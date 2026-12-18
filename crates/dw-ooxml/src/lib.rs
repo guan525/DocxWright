@@ -1,14 +1,36 @@
+pub mod bibliography;
+pub mod fields;
+pub mod footnotes;
+pub mod image_embed;
+pub mod math;
+pub mod table;
+
+pub use bibliography::{extract_bibliography_keys, BibDatabase, CitationContext};
+pub use fields::sanitize_bookmark_name;
+pub use image_embed::DEFAULT_MIN_DPI;
+pub use math::{MathConverter, Tex2WordMathConverter};
+
 use dw_model::{
-    Block, BlockKind, Document, IndentValue, LineSpacing, ResolvedPageConfig, ResolvedStyles,
-    RoleStyle, RoleStylePatch, SemanticRole, TextRun,
+    BibliographyFormat, Block, BlockKind, CaptionRules, CitationRules, CrossRefTargetKind,
+    Diagnostic, Document, FootnoteDef, FootnoteRules, ImagePreflightReport, IndentValue,
+    InlineNode, LineSpacing, MathDisplayMode, PageNumberFormat, PageTemplateConfig,
+    ResolvedPageConfig, ResolvedStyles, RoleStyle, RoleStylePatch, SectionBreakKind, SemanticRole,
+    SourceSpan, TextRun,
 };
+use footnotes::{
+    build_footnotes_xml, write_footnote_pr, write_footnote_reference, FootnoteRegistry,
+    FOOTNOTES_CONTENT_TYPE, FOOTNOTES_REL_TYPE,
+};
+use image_embed::{write_figure_block, MediaRegistry, IMAGE_REL_TYPE};
+use math::{write_display_math_block, write_omml_raw};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use table::write_table_block;
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -46,6 +68,60 @@ pub enum OoxmlError {
     LimitExceeded(String),
     #[error("Missing required OOXML part: `{0}`")]
     MissingPart(String),
+    #[error("Invalid table structure: {0}")]
+    InvalidTable(String),
+    #[error("Unsafe asset path rejected: `{0}`")]
+    UnsafeAssetPath(String),
+    #[error("Image embedding error: {0}")]
+    ImageError(String),
+    #[error("OMML math conversion failed for `{latex}`: {message}")]
+    MathConversion { latex: String, message: String },
+    #[error("Footnote error: {0}")]
+    Footnote(String),
+    #[error("Bibliography/CSL error: {0}")]
+    Bibliography(String),
+    #[error("Invalid OOXML relationship or content-type: {0}")]
+    InvalidRelationship(String),
+}
+
+/// Compilation context carrying Phase 2 academic assets, rules, and rendering flags.
+#[derive(Debug, Clone)]
+pub struct CompileContext {
+    pub project_dir: Option<PathBuf>,
+    pub bibliography_raw: Option<(String, BibliographyFormat)>,
+    pub csl_xml: Option<String>,
+    pub caption_rules: CaptionRules,
+    pub table_rules: TableRulesAlias,
+    pub citation_rules: CitationRules,
+    pub footnote_rules: FootnoteRules,
+    pub embed_anchors: bool,
+    pub blind_mode: bool,
+}
+
+type TableRulesAlias = dw_model::TableRules;
+
+impl Default for CompileContext {
+    fn default() -> Self {
+        Self {
+            project_dir: None,
+            bibliography_raw: None,
+            csl_xml: None,
+            caption_rules: CaptionRules::default(),
+            table_rules: dw_model::TableRules::default(),
+            citation_rules: CitationRules::default(),
+            footnote_rules: FootnoteRules::default(),
+            embed_anchors: true,
+            blind_mode: false,
+        }
+    }
+}
+
+/// Rich output produced by `compile_to_docx_bytes_with_context`.
+#[derive(Debug, Clone)]
+pub struct CompileReport {
+    pub bytes: Vec<u8>,
+    pub image_reports: Vec<ImagePreflightReport>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Outcome of atomically saving a compiled `.docx` file (ADR-006).
@@ -62,53 +138,113 @@ pub enum WriteOutcome {
 }
 
 /// Compiles a semantic `Document` into complete, valid `.docx` bytes using resolved semantic styles.
+/// Kept backward-compatible with Phase 0/1 callers.
 pub fn compile_to_docx_bytes(
     doc: &Document,
     styles: &ResolvedStyles,
     embed_anchors: bool,
 ) -> Result<Vec<u8>, OoxmlError> {
+    let ctx = CompileContext {
+        embed_anchors,
+        ..CompileContext::default()
+    };
+    let report = compile_to_docx_bytes_with_context(doc, styles, &ctx)?;
+    Ok(report.bytes)
+}
+
+/// Compiles a semantic `Document` with full Phase 2 academic support (tables, images, native OMML,
+/// complex fields, native footnotes, and hayagriva/citationberg bibliography + language post-processing).
+pub fn compile_to_docx_bytes_with_context(
+    doc: &Document,
+    styles: &ResolvedStyles,
+    ctx: &CompileContext,
+) -> Result<CompileReport, OoxmlError> {
+    let bib_db = match ctx.bibliography_raw {
+        Some((ref raw, fmt)) => Some(BibDatabase::parse(raw, fmt)?),
+        None => None,
+    };
+    let mut cite_ctx = CitationContext::new(bib_db.as_ref(), ctx.csl_xml.as_deref())?;
+    let math_converter =
+        Tex2WordMathConverter::new(styles.role(SemanticRole::Body).font_east_asia.clone());
+
+    let mut all_footnote_defs: Vec<FootnoteDef> = doc.footnotes.clone();
+    collect_inline_footnote_defs(&doc.blocks, ctx.blind_mode, &mut all_footnote_defs);
+    let mut footnote_registry = FootnoteRegistry::new(all_footnote_defs);
+
+    let mut diagnostics = Vec::new();
+    let doc_index =
+        build_document_index(&doc.blocks, ctx.blind_mode, &mut cite_ctx, &mut diagnostics)?;
+
+    let mut media_registry = MediaRegistry::new();
+    let mut rel_allocator = RelAllocator::new(); // rId1=styles, rId2=settings
+
+    let document_xml = build_document_xml(
+        doc,
+        styles,
+        ctx,
+        &doc_index,
+        &math_converter,
+        &mut cite_ctx,
+        &mut footnote_registry,
+        &mut media_registry,
+        &mut rel_allocator,
+        &mut diagnostics,
+    )?;
+
+    let footnotes_xml = if !footnote_registry.is_empty() {
+        let entries = footnote_registry.entries();
+        let xml = build_footnotes_xml(&entries, |writer, inlines| {
+            let mut dummy_fn = FootnoteRegistry::default();
+            render_inlines_common(
+                writer,
+                inlines,
+                None,
+                None,
+                false,
+                false,
+                &doc_index,
+                &math_converter,
+                &mut cite_ctx,
+                &ctx.citation_rules,
+                &mut dummy_fn,
+                &ctx.caption_rules,
+            )
+        })?;
+        Some((rel_allocator.next_id(), xml))
+    } else {
+        None
+    };
+
+    diagnostics.append(&mut media_registry.diagnostics);
+
+    let content_types =
+        build_content_types(&media_registry.used_extensions, footnotes_xml.is_some());
+    let doc_rels = build_document_rels(
+        &media_registry.media,
+        footnotes_xml.as_ref().map(|(id, _)| id.as_str()),
+    );
+    let styles_xml = build_styles_xml(styles, &doc.language)?;
+    let settings_xml = build_settings_xml(&ctx.footnote_rules)?;
+    let core_props_xml = build_core_props_xml(&doc.title, &doc.language, ctx.blind_mode)?;
+
     let mut buffer = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut buffer);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        write_part(
-            &mut zip,
-            "[Content_Types].xml",
-            options,
-            &build_content_types(),
-        )?;
+        write_part(&mut zip, "[Content_Types].xml", options, &content_types)?;
         write_part(&mut zip, "_rels/.rels", options, &build_root_rels())?;
-        write_part(
-            &mut zip,
-            "word/_rels/document.xml.rels",
-            options,
-            &build_document_rels(),
-        )?;
-        write_part(
-            &mut zip,
-            "word/styles.xml",
-            options,
-            &build_styles_xml(styles, &doc.language)?,
-        )?;
-        write_part(
-            &mut zip,
-            "word/settings.xml",
-            options,
-            &build_settings_xml(),
-        )?;
-        write_part(
-            &mut zip,
-            "word/document.xml",
-            options,
-            &build_document_xml(&doc.blocks, styles, embed_anchors)?,
-        )?;
-        write_part(
-            &mut zip,
-            "docProps/core.xml",
-            options,
-            &build_core_props_xml(&doc.title, &doc.language)?,
-        )?;
+        write_part(&mut zip, "word/_rels/document.xml.rels", options, &doc_rels)?;
+        write_part(&mut zip, "word/styles.xml", options, &styles_xml)?;
+        write_part(&mut zip, "word/settings.xml", options, &settings_xml)?;
+        write_part(&mut zip, "word/document.xml", options, &document_xml)?;
+        if let Some((_, ref fn_xml)) = footnotes_xml {
+            write_part(&mut zip, "word/footnotes.xml", options, fn_xml)?;
+        }
+        for media in &media_registry.media {
+            write_part(&mut zip, &media.part_name, options, &media.bytes)?;
+        }
+        write_part(&mut zip, "docProps/core.xml", options, &core_props_xml)?;
         write_part(
             &mut zip,
             "docProps/app.xml",
@@ -117,7 +253,253 @@ pub fn compile_to_docx_bytes(
         )?;
         zip.finish()?;
     }
-    Ok(buffer.into_inner())
+
+    Ok(CompileReport {
+        bytes: buffer.into_inner(),
+        image_reports: media_registry.reports,
+        diagnostics,
+    })
+}
+
+#[derive(Debug)]
+struct RelAllocator {
+    next_num: usize,
+}
+
+impl RelAllocator {
+    fn new() -> Self {
+        // rId1 = styles.xml, rId2 = settings.xml
+        Self { next_num: 3 }
+    }
+
+    fn next_id(&mut self) -> String {
+        let id = format!("rId{}", self.next_num);
+        self.next_num += 1;
+        id
+    }
+}
+
+/// Pre-pass index mapping explicit labels and block IDs to sequential display numbers
+/// so `SEQ` cached placeholders and `REF` cached values are accurate before Word updates fields.
+#[derive(Debug, Default)]
+struct DocumentIndex {
+    figure_by_id: BTreeMap<String, usize>,
+    table_by_id: BTreeMap<String, usize>,
+    equation_by_id: BTreeMap<String, usize>,
+    label_display: BTreeMap<String, String>,
+    heading_counters: [usize; 6],
+}
+
+fn collect_inline_footnote_defs(blocks: &[Block], blind_mode: bool, out: &mut Vec<FootnoteDef>) {
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Slot {
+                blind_hide,
+                children,
+                ..
+            } => {
+                if blind_mode && *blind_hide {
+                    continue;
+                }
+                collect_inline_footnote_defs(children, blind_mode, out);
+            }
+            BlockKind::FootnoteDefinitions(defs) => out.extend(defs.iter().cloned()),
+            _ => {}
+        }
+    }
+}
+
+fn build_document_index(
+    blocks: &[Block],
+    blind_mode: bool,
+    cite_ctx: &mut CitationContext<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<DocumentIndex, OoxmlError> {
+    let mut index = DocumentIndex::default();
+    let mut warned_no_bib = BTreeSet::new();
+    let mut fig_seq = 0usize;
+    let mut tbl_seq = 0usize;
+    let mut eq_seq = 0usize;
+    walk_for_index(
+        blocks,
+        blind_mode,
+        &mut index,
+        &mut fig_seq,
+        &mut tbl_seq,
+        &mut eq_seq,
+        cite_ctx,
+        &mut warned_no_bib,
+        diagnostics,
+    )?;
+    Ok(index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_for_index(
+    blocks: &[Block],
+    blind_mode: bool,
+    index: &mut DocumentIndex,
+    fig_seq: &mut usize,
+    tbl_seq: &mut usize,
+    eq_seq: &mut usize,
+    cite_ctx: &mut CitationContext<'_>,
+    warned_no_bib: &mut BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), OoxmlError> {
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Slot {
+                blind_hide,
+                children,
+                ..
+            } => {
+                if blind_mode && *blind_hide {
+                    continue;
+                }
+                walk_for_index(
+                    children,
+                    blind_mode,
+                    index,
+                    fig_seq,
+                    tbl_seq,
+                    eq_seq,
+                    cite_ctx,
+                    warned_no_bib,
+                    diagnostics,
+                )?;
+            }
+            BlockKind::Heading { level } => {
+                let lvl = (*level).clamp(1, 6) as usize;
+                index.heading_counters[lvl - 1] += 1;
+                for c in &mut index.heading_counters[lvl..] {
+                    *c = 0;
+                }
+                let sec_num = index.heading_counters[..lvl]
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if let Some(ref lbl) = block.label {
+                    index.label_display.insert(lbl.clone(), sec_num);
+                }
+                register_inlines_citations(
+                    &block.inlines,
+                    &block.span,
+                    cite_ctx,
+                    warned_no_bib,
+                    diagnostics,
+                )?;
+            }
+            BlockKind::Figure(fig) => {
+                *fig_seq += 1;
+                index.figure_by_id.insert(block.id.clone(), *fig_seq);
+                if let Some(lbl) = fig.label.as_ref().or(block.label.as_ref()) {
+                    index.label_display.insert(lbl.clone(), fig_seq.to_string());
+                }
+                if let Some(ref cap) = fig.caption {
+                    register_inlines_citations(
+                        cap,
+                        &block.span,
+                        cite_ctx,
+                        warned_no_bib,
+                        diagnostics,
+                    )?;
+                }
+            }
+            BlockKind::Table(tbl) => {
+                *tbl_seq += 1;
+                index.table_by_id.insert(block.id.clone(), *tbl_seq);
+                if let Some(lbl) = tbl.label.as_ref().or(block.label.as_ref()) {
+                    index.label_display.insert(lbl.clone(), tbl_seq.to_string());
+                }
+                if let Some(ref cap) = tbl.caption {
+                    register_inlines_citations(
+                        cap,
+                        &block.span,
+                        cite_ctx,
+                        warned_no_bib,
+                        diagnostics,
+                    )?;
+                }
+                for row in tbl.header_rows.iter().chain(tbl.body_rows.iter()) {
+                    for cell in &row.cells {
+                        register_inlines_citations(
+                            &cell.inlines,
+                            &cell.span,
+                            cite_ctx,
+                            warned_no_bib,
+                            diagnostics,
+                        )?;
+                    }
+                }
+                if let Some(ref note) = tbl.note {
+                    register_inlines_citations(
+                        note,
+                        &block.span,
+                        cite_ctx,
+                        warned_no_bib,
+                        diagnostics,
+                    )?;
+                }
+            }
+            BlockKind::DisplayMath(math) => {
+                if math.numbered {
+                    *eq_seq += 1;
+                    index.equation_by_id.insert(block.id.clone(), *eq_seq);
+                    if let Some(lbl) = math.label.as_ref().or(block.label.as_ref()) {
+                        let disp = math
+                            .custom_number
+                            .clone()
+                            .unwrap_or_else(|| eq_seq.to_string());
+                        index.label_display.insert(lbl.clone(), format!("({disp})"));
+                    }
+                }
+            }
+            BlockKind::Paragraph | BlockKind::ListItem { .. } | BlockKind::BlockQuote => {
+                register_inlines_citations(
+                    &block.inlines,
+                    &block.span,
+                    cite_ctx,
+                    warned_no_bib,
+                    diagnostics,
+                )?;
+            }
+            BlockKind::TocPlaceholder { .. }
+            | BlockKind::SectionBreak(_)
+            | BlockKind::BibliographyPlaceholder { .. }
+            | BlockKind::FootnoteDefinitions(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn register_inlines_citations(
+    inlines: &[InlineNode],
+    span: &SourceSpan,
+    cite_ctx: &mut CitationContext<'_>,
+    warned_no_bib: &mut BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), OoxmlError> {
+    for node in inlines {
+        if let InlineNode::Citation(group) = node {
+            for item in &group.items {
+                if !cite_ctx.has_database() && warned_no_bib.insert(item.key.clone()) {
+                    diagnostics.push(Diagnostic::warning(
+                        "W3141",
+                        span,
+                        format!("@{}", item.key),
+                        format!(
+                            "citation `@{}` encountered without a loaded bibliography database; keeping literal placeholder",
+                            item.key
+                        ),
+                        "configure `[project].bibliography` or pass `CompileContext.bibliography_raw`",
+                    ));
+                }
+                cite_ctx.register_key(&item.key)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compiles, writes to a sibling temp file, re-validates ZIP/XML structure, and atomically replaces `target`.
@@ -194,6 +576,7 @@ pub fn validate_docx_bytes(bytes: &[u8]) -> Result<ValidationSummary, OoxmlError
     let mut total_bytes: u64 = 0;
     let mut seen_parts = BTreeSet::new();
     let mut parts = Vec::with_capacity(entry_count);
+    let mut xml_contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     for i in 0..entry_count {
         let entry = archive.by_index(i)?;
@@ -218,6 +601,15 @@ pub fn validate_docx_bytes(bytes: &[u8]) -> Result<ValidationSummary, OoxmlError
 
         if name.ends_with(".xml") || name.ends_with(".rels") {
             verify_xml_well_formed(&name, &data)?;
+            if matches!(
+                name.as_str(),
+                "[Content_Types].xml"
+                    | "word/_rels/document.xml.rels"
+                    | "word/document.xml"
+                    | "word/footnotes.xml"
+            ) {
+                xml_contents.insert(name.clone(), data);
+            }
         }
 
         seen_parts.insert(name.clone());
@@ -230,11 +622,249 @@ pub fn validate_docx_bytes(bytes: &[u8]) -> Result<ValidationSummary, OoxmlError
         }
     }
 
+    validate_content_types_and_rels(&seen_parts, &xml_contents)?;
+
     Ok(ValidationSummary {
         entry_count,
         total_uncompressed_bytes: total_bytes,
         parts,
     })
+}
+
+fn validate_content_types_and_rels(
+    seen_parts: &BTreeSet<String>,
+    xml_contents: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), OoxmlError> {
+    let ct_bytes = xml_contents
+        .get("[Content_Types].xml")
+        .ok_or_else(|| OoxmlError::MissingPart("[Content_Types].xml".to_string()))?;
+    let (default_exts, overrides) = parse_content_types(ct_bytes)?;
+
+    for part in seen_parts {
+        if part.ends_with(".xml") || part.ends_with(".rels") || part.ends_with('/') {
+            continue;
+        }
+        let ext = Path::new(part)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !default_exts.contains(&ext) && !overrides.contains(&format!("/{part}")) {
+            return Err(OoxmlError::InvalidRelationship(format!(
+                "part `{part}` has no matching Default extension or Override in [Content_Types].xml"
+            )));
+        }
+    }
+
+    let rels_bytes = xml_contents
+        .get("word/_rels/document.xml.rels")
+        .ok_or_else(|| OoxmlError::MissingPart("word/_rels/document.xml.rels".to_string()))?;
+    let rels = parse_relationships(rels_bytes)?;
+    let mut seen_rids = BTreeSet::new();
+    let mut footnotes_rel_registered = false;
+    for (rid, target) in rels {
+        if !seen_rids.insert(rid.clone()) {
+            return Err(OoxmlError::InvalidRelationship(format!(
+                "duplicate relationship Id `{rid}` in word/_rels/document.xml.rels"
+            )));
+        }
+        ensure_safe_zip_path(&target)?;
+        let resolved = format!("word/{target}");
+        if !seen_parts.contains(&resolved) {
+            return Err(OoxmlError::InvalidRelationship(format!(
+                "relationship `{rid}` points to missing part `{resolved}`"
+            )));
+        }
+        if target == "footnotes.xml" {
+            footnotes_rel_registered = true;
+        }
+    }
+
+    if seen_parts.contains("word/footnotes.xml") {
+        if !footnotes_rel_registered {
+            return Err(OoxmlError::InvalidRelationship(
+                "word/footnotes.xml exists but is not registered in word/_rels/document.xml.rels"
+                    .to_string(),
+            ));
+        }
+        if !overrides.contains("/word/footnotes.xml") {
+            return Err(OoxmlError::InvalidRelationship(
+                "word/footnotes.xml exists but has no Override in [Content_Types].xml".to_string(),
+            ));
+        }
+        let fn_bytes = xml_contents.get("word/footnotes.xml").unwrap();
+        let (fn_ids, has_sep, has_cont) = parse_footnote_ids(fn_bytes)?;
+        if !has_sep || !has_cont {
+            return Err(OoxmlError::Footnote(
+                "word/footnotes.xml missing required separator (id=-1) or continuationSeparator (id=0)"
+                    .to_string(),
+            ));
+        }
+        let doc_bytes = xml_contents.get("word/document.xml").unwrap();
+        for ref_id in parse_footnote_refs(doc_bytes)? {
+            if !fn_ids.contains(&ref_id) {
+                return Err(OoxmlError::Footnote(format!(
+                    "document.xml references missing footnote id `{ref_id}`"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_content_types(bytes: &[u8]) -> Result<(BTreeSet<String>, BTreeSet<String>), OoxmlError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    let mut exts = BTreeSet::new();
+    let mut overrides = BTreeSet::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                if local.as_ref() == b"Default" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"Extension" {
+                            if let Ok(val) = attr.unescape_value() {
+                                exts.insert(val.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                } else if local.as_ref() == b"Override" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"PartName" {
+                            if let Ok(val) = attr.unescape_value() {
+                                overrides.insert(val.into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(source) => {
+                return Err(OoxmlError::XmlParse {
+                    part: "[Content_Types].xml".to_string(),
+                    source,
+                });
+            }
+        }
+        buf.clear();
+    }
+    Ok((exts, overrides))
+}
+
+fn parse_relationships(bytes: &[u8]) -> Result<Vec<(String, String)>, OoxmlError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    let mut rels = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                if e.local_name().as_ref() == b"Relationship" {
+                    let mut id = None;
+                    let mut target = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            b"Id" => id = attr.unescape_value().ok().map(|v| v.into_owned()),
+                            b"Target" => {
+                                target = attr.unescape_value().ok().map(|v| v.into_owned())
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let (Some(i), Some(t)) = (id, target) {
+                        rels.push((i, t));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(source) => {
+                return Err(OoxmlError::XmlParse {
+                    part: "word/_rels/document.xml.rels".to_string(),
+                    source,
+                });
+            }
+        }
+        buf.clear();
+    }
+    Ok(rels)
+}
+
+fn parse_footnote_ids(bytes: &[u8]) -> Result<(BTreeSet<String>, bool, bool), OoxmlError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut has_sep = false;
+    let mut has_cont = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if e.local_name().as_ref() == b"footnote" {
+                    let mut id = None;
+                    let mut ftype = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            b"w:id" => id = attr.unescape_value().ok().map(|v| v.into_owned()),
+                            b"w:type" => ftype = attr.unescape_value().ok().map(|v| v.into_owned()),
+                            _ => {}
+                        }
+                    }
+                    if let Some(i) = id {
+                        if ftype.as_deref() == Some("separator") && i == "-1" {
+                            has_sep = true;
+                        }
+                        if ftype.as_deref() == Some("continuationSeparator") && i == "0" {
+                            has_cont = true;
+                        }
+                        ids.insert(i);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(source) => {
+                return Err(OoxmlError::XmlParse {
+                    part: "word/footnotes.xml".to_string(),
+                    source,
+                });
+            }
+        }
+        buf.clear();
+    }
+    Ok((ids, has_sep, has_cont))
+}
+
+fn parse_footnote_refs(bytes: &[u8]) -> Result<Vec<String>, OoxmlError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    let mut refs = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                if e.local_name().as_ref() == b"footnoteReference" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"w:id" {
+                            if let Ok(v) = attr.unescape_value() {
+                                refs.push(v.into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(source) => {
+                return Err(OoxmlError::XmlParse {
+                    part: "word/document.xml".to_string(),
+                    source,
+                });
+            }
+        }
+        buf.clear();
+    }
+    Ok(refs)
 }
 
 fn ensure_safe_zip_path(name: &str) -> Result<(), OoxmlError> {
@@ -299,19 +929,42 @@ fn preview_fallback_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{stem}.preview.docx"))
 }
 
-fn build_content_types() -> Vec<u8> {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn build_content_types(used_extensions: &BTreeSet<String>, has_footnotes: bool) -> Vec<u8> {
+    let mut out = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>"#,
+    );
+    for ext in used_extensions {
+        let ct = match ext.as_str() {
+            "png" => "image/png",
+            "jpeg" | "jpg" => "image/jpeg",
+            "tiff" | "tif" => "image/tiff",
+            _ => continue,
+        };
+        out.push_str(&format!(
+            "\n  <Default Extension=\"{ext}\" ContentType=\"{ct}\"/>"
+        ));
+    }
+    out.push_str(
+        r#"
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+    );
+    if has_footnotes {
+        out.push_str(&format!(
+            "\n  <Override PartName=\"/word/footnotes.xml\" ContentType=\"{FOOTNOTES_CONTENT_TYPE}\"/>"
+        ));
+    }
+    out.push_str(
+        r#"
   <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
   <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
-</Types>"#
-        .as_bytes()
-        .to_vec()
+</Types>"#,
+    );
+    out.into_bytes()
 }
 
 fn build_root_rels() -> Vec<u8> {
@@ -325,25 +978,59 @@ fn build_root_rels() -> Vec<u8> {
         .to_vec()
 }
 
-fn build_document_rels() -> Vec<u8> {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn build_document_rels(
+    media: &[image_embed::EmbeddedMedia],
+    footnotes_rel_id: Option<&str>,
+) -> Vec<u8> {
+    let mut out = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
-</Relationships>"#
-        .as_bytes()
-        .to_vec()
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+    );
+    for item in media {
+        out.push_str(&format!(
+            "\n  <Relationship Id=\"{}\" Type=\"{IMAGE_REL_TYPE}\" Target=\"{}\"/>",
+            item.rel_id, item.rel_target
+        ));
+    }
+    if let Some(fid) = footnotes_rel_id {
+        out.push_str(&format!(
+            "\n  <Relationship Id=\"{fid}\" Type=\"{FOOTNOTES_REL_TYPE}\" Target=\"footnotes.xml\"/>"
+        ));
+    }
+    out.push_str("\n</Relationships>");
+    out.into_bytes()
 }
 
-fn build_settings_xml() -> Vec<u8> {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:compat>
-    <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>
-  </w:compat>
-</w:settings>"#
-        .as_bytes()
-        .to_vec()
+fn build_settings_xml(footnote_rules: &FootnoteRules) -> Result<Vec<u8>, OoxmlError> {
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    writer.write_event(Event::Decl(BytesDecl::new(
+        "1.0",
+        Some("UTF-8"),
+        Some("yes"),
+    )))?;
+
+    let mut root = BytesStart::new("w:settings");
+    root.push_attribute((
+        "xmlns:w",
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    ));
+    writer.write_event(Event::Start(root))?;
+
+    // Strict CT_Settings order: footnotePr precedes compat.
+    write_footnote_pr(&mut writer, footnote_rules)?;
+
+    writer.write_event(Event::Start(BytesStart::new("w:compat")))?;
+    let mut cs = BytesStart::new("w:compatSetting");
+    cs.push_attribute(("w:name", "compatibilityMode"));
+    cs.push_attribute(("w:uri", "http://schemas.microsoft.com/office/word"));
+    cs.push_attribute(("w:val", "15"));
+    writer.write_event(Event::Empty(cs))?;
+    writer.write_event(Event::End(BytesEnd::new("w:compat")))?;
+
+    writer.write_event(Event::End(BytesEnd::new("w:settings")))?;
+    Ok(writer.into_inner().into_inner())
 }
 
 fn build_app_props_xml() -> Vec<u8> {
@@ -355,7 +1042,11 @@ fn build_app_props_xml() -> Vec<u8> {
         .to_vec()
 }
 
-fn build_core_props_xml(title: &str, language: &str) -> Result<Vec<u8>, OoxmlError> {
+fn build_core_props_xml(
+    title: &str,
+    language: &str,
+    blind_mode: bool,
+) -> Result<Vec<u8>, OoxmlError> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     writer.write_event(Event::Decl(BytesDecl::new(
         "1.0",
@@ -373,7 +1064,9 @@ fn build_core_props_xml(title: &str, language: &str) -> Result<Vec<u8>, OoxmlErr
 
     write_text_element(&mut writer, "dc:title", title)?;
     write_text_element(&mut writer, "dc:language", language)?;
-    write_text_element(&mut writer, "cp:lastModifiedBy", "DocxWright")?;
+    if !blind_mode {
+        write_text_element(&mut writer, "cp:lastModifiedBy", "DocxWright")?;
+    }
 
     writer.write_event(Event::End(BytesEnd::new("cp:coreProperties")))?;
     Ok(writer.into_inner().into_inner())
@@ -417,6 +1110,17 @@ fn build_styles_xml(styles: &ResolvedStyles, language: &str) -> Result<Vec<u8>, 
         }
         write_role_style(&mut writer, role, styles.role(role), false)?;
     }
+
+    // Character style for Word native footnote markers.
+    let mut fn_char = BytesStart::new("w:style");
+    fn_char.push_attribute(("w:type", "character"));
+    fn_char.push_attribute(("w:styleId", "FootnoteReference"));
+    writer.write_event(Event::Start(fn_char))?;
+    write_empty_val(&mut writer, "w:name", "footnote reference")?;
+    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
+    write_empty_val(&mut writer, "w:vertAlign", "superscript")?;
+    writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
+    writer.write_event(Event::End(BytesEnd::new("w:style")))?;
 
     writer.write_event(Event::End(BytesEnd::new("w:styles")))?;
     Ok(writer.into_inner().into_inner())
@@ -599,10 +1303,51 @@ fn write_role_rpr(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct ActiveSection {
+    page: ResolvedPageConfig,
+    break_kind: Option<SectionBreakKind>,
+    pg_num_fmt: Option<PageNumberFormat>,
+    pg_num_start: Option<u32>,
+}
+
+fn printable_width_twips(page: &ResolvedPageConfig) -> u32 {
+    let (paper_w, _) = page.paper_size.dimensions_twips();
+    let usable = paper_w
+        .saturating_sub(page.margins.left.twips.max(0) as u32)
+        .saturating_sub(page.margins.right.twips.max(0) as u32);
+    let cols = u32::from(page.columns.clamp(1, 4));
+    if cols > 1 {
+        let gap = page.column_gap.twips.max(0) as u32;
+        usable.saturating_sub(gap * (cols - 1)) / cols
+    } else {
+        usable
+    }
+}
+
+fn resolved_page_from_template(tpl: &PageTemplateConfig) -> ResolvedPageConfig {
+    ResolvedPageConfig {
+        paper_size: tpl.size,
+        margins: tpl.margins,
+        columns: tpl.columns,
+        column_gap: tpl.column_gap,
+        line_numbers: tpl.line_numbers,
+        page_limit: tpl.page_limit,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_document_xml(
-    blocks: &[Block],
+    doc: &Document,
     styles: &ResolvedStyles,
-    embed_anchors: bool,
+    ctx: &CompileContext,
+    doc_index: &DocumentIndex,
+    math_converter: &dyn MathConverter,
+    cite_ctx: &mut CitationContext<'_>,
+    footnote_registry: &mut FootnoteRegistry,
+    media_registry: &mut MediaRegistry,
+    rel_allocator: &mut RelAllocator,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<u8>, OoxmlError> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     writer.write_event(Event::Decl(BytesDecl::new(
@@ -611,36 +1356,72 @@ fn build_document_xml(
         Some("yes"),
     )))?;
 
-    let mut doc = BytesStart::new("w:document");
-    doc.push_attribute((
+    let mut root = BytesStart::new("w:document");
+    root.push_attribute((
         "xmlns:w",
         "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     ));
-    doc.push_attribute((
+    root.push_attribute((
         "xmlns:w14",
         "http://schemas.microsoft.com/office/word/2010/wordml",
     ));
-    doc.push_attribute((
+    root.push_attribute((
+        "xmlns:m",
+        "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    ));
+    root.push_attribute((
+        "xmlns:r",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    ));
+    root.push_attribute((
+        "xmlns:wp",
+        "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    ));
+    root.push_attribute((
+        "xmlns:a",
+        "http://schemas.openxmlformats.org/drawingml/2006/main",
+    ));
+    root.push_attribute((
+        "xmlns:pic",
+        "http://schemas.openxmlformats.org/drawingml/2006/picture",
+    ));
+    root.push_attribute((
         "xmlns:mc",
         "http://schemas.openxmlformats.org/markup-compatibility/2006",
     ));
-    doc.push_attribute(("mc:Ignorable", "w14"));
-    writer.write_event(Event::Start(doc))?;
+    root.push_attribute(("mc:Ignorable", "w14"));
+    writer.write_event(Event::Start(root))?;
 
     writer.write_event(Event::Start(BytesStart::new("w:body")))?;
 
     let mut next_bookmark_id: usize = 1;
-    for block in blocks {
+    let mut active_section = ActiveSection {
+        page: styles.page.clone(),
+        break_kind: None,
+        pg_num_fmt: None,
+        pg_num_start: None,
+    };
+
+    for block in &doc.blocks {
         write_block(
             &mut writer,
+            doc,
             block,
             styles,
-            embed_anchors,
+            ctx,
+            doc_index,
+            math_converter,
+            cite_ctx,
+            footnote_registry,
+            media_registry,
+            rel_allocator,
+            &mut active_section,
             &mut next_bookmark_id,
+            diagnostics,
         )?;
     }
 
-    write_sect_pr(&mut writer, &styles.page)?;
+    write_sect_pr(&mut writer, &active_section, &ctx.footnote_rules)?;
 
     writer.write_event(Event::End(BytesEnd::new("w:body")))?;
     writer.write_event(Event::End(BytesEnd::new("w:document")))?;
@@ -649,9 +1430,25 @@ fn build_document_xml(
 
 fn write_sect_pr(
     writer: &mut Writer<Cursor<Vec<u8>>>,
-    page: &ResolvedPageConfig,
+    section: &ActiveSection,
+    footnote_rules: &FootnoteRules,
 ) -> Result<(), OoxmlError> {
+    let page = &section.page;
     writer.write_event(Event::Start(BytesStart::new("w:sectPr")))?;
+
+    // Strict CT_SectPr order: footnotePr -> type -> pgSz -> pgMar -> lnNumType -> pgNumType -> cols
+    write_footnote_pr(writer, footnote_rules)?;
+
+    if let Some(kind) = section.break_kind {
+        let val = match kind {
+            SectionBreakKind::NextPage => "nextPage",
+            SectionBreakKind::Continuous => "continuous",
+            SectionBreakKind::EvenPage => "evenPage",
+            SectionBreakKind::OddPage => "oddPage",
+        };
+        write_empty_val(writer, "w:type", val)?;
+    }
+
     let (w, h) = page.paper_size.dimensions_twips();
     let mut pg_sz = BytesStart::new("w:pgSz");
     pg_sz.push_attribute(("w:w", w.to_string().as_str()));
@@ -669,6 +1466,30 @@ fn write_sect_pr(
     pg_mar.push_attribute(("w:gutter", m.gutter.twips.max(0).to_string().as_str()));
     writer.write_event(Event::Empty(pg_mar))?;
 
+    if page.line_numbers {
+        let mut ln = BytesStart::new("w:lnNumType");
+        ln.push_attribute(("w:countBy", "1"));
+        ln.push_attribute(("w:restart", "continuous"));
+        writer.write_event(Event::Empty(ln))?;
+    }
+
+    if section.pg_num_fmt.is_some() || section.pg_num_start.is_some() {
+        let mut pn = BytesStart::new("w:pgNumType");
+        if let Some(fmt) = section.pg_num_fmt {
+            let val = match fmt {
+                PageNumberFormat::Decimal => "decimal",
+                PageNumberFormat::LowerRoman => "lowerRoman",
+                PageNumberFormat::UpperRoman => "upperRoman",
+                PageNumberFormat::None => "none",
+            };
+            pn.push_attribute(("w:fmt", val));
+        }
+        if let Some(start) = section.pg_num_start {
+            pn.push_attribute(("w:start", start.to_string().as_str()));
+        }
+        writer.write_event(Event::Empty(pn))?;
+    }
+
     let cols = page.columns.clamp(1, 4);
     let mut cols_elem = BytesStart::new("w:cols");
     if cols > 1 {
@@ -677,79 +1498,376 @@ fn write_sect_pr(
     cols_elem.push_attribute(("w:space", page.column_gap.twips.max(0).to_string().as_str()));
     writer.write_event(Event::Empty(cols_elem))?;
 
-    if page.line_numbers {
-        let mut ln = BytesStart::new("w:lnNumType");
-        ln.push_attribute(("w:countBy", "1"));
-        ln.push_attribute(("w:restart", "continuous"));
-        writer.write_event(Event::Empty(ln))?;
-    }
-
     writer.write_event(Event::End(BytesEnd::new("w:sectPr")))?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_block(
     writer: &mut Writer<Cursor<Vec<u8>>>,
+    doc: &Document,
     block: &Block,
     styles: &ResolvedStyles,
-    embed_anchors: bool,
+    ctx: &CompileContext,
+    doc_index: &DocumentIndex,
+    math_converter: &dyn MathConverter,
+    cite_ctx: &mut CitationContext<'_>,
+    footnote_registry: &mut FootnoteRegistry,
+    media_registry: &mut MediaRegistry,
+    rel_allocator: &mut RelAllocator,
+    active_section: &mut ActiveSection,
     next_bookmark_id: &mut usize,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), OoxmlError> {
-    if let BlockKind::Slot { children, .. } = &block.kind {
-        for child in children {
-            write_block(writer, child, styles, embed_anchors, next_bookmark_id)?;
+    let embed_anchors = ctx.embed_anchors;
+    let col_width = printable_width_twips(&active_section.page);
+
+    match &block.kind {
+        BlockKind::Slot {
+            blind_hide,
+            children,
+            ..
+        } => {
+            if ctx.blind_mode && *blind_hide {
+                return Ok(());
+            }
+            for child in children {
+                write_block(
+                    writer,
+                    doc,
+                    child,
+                    styles,
+                    ctx,
+                    doc_index,
+                    math_converter,
+                    cite_ctx,
+                    footnote_registry,
+                    media_registry,
+                    rel_allocator,
+                    active_section,
+                    next_bookmark_id,
+                    diagnostics,
+                )?;
+            }
+            Ok(())
         }
-        return Ok(());
+        BlockKind::FootnoteDefinitions(_) => Ok(()),
+        BlockKind::SectionBreak(spec) => {
+            writer.write_event(Event::Start(BytesStart::new("w:p")))?;
+            writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+            write_sect_pr(writer, active_section, &ctx.footnote_rules)?;
+            writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+
+            if let Some(ref cfg) = spec.page_config {
+                active_section.page = resolved_page_from_template(cfg);
+            }
+            active_section.break_kind = Some(spec.kind);
+            active_section.pg_num_fmt = spec.page_number_format;
+            active_section.pg_num_start = spec.page_number_start;
+            Ok(())
+        }
+        BlockKind::Table(table) => {
+            let seq_num = doc_index.table_by_id.get(&block.id).copied().unwrap_or(1);
+            write_table_block(
+                writer,
+                table,
+                block.label.as_deref(),
+                &block.para_id,
+                embed_anchors,
+                seq_num,
+                col_width,
+                &ctx.caption_rules,
+                &ctx.table_rules,
+                next_bookmark_id,
+                |w, inlines, _align, force_bold, force_underline| {
+                    render_inlines_common(
+                        w,
+                        inlines,
+                        None,
+                        None,
+                        force_bold,
+                        force_underline,
+                        doc_index,
+                        math_converter,
+                        cite_ctx,
+                        &ctx.citation_rules,
+                        footnote_registry,
+                        &ctx.caption_rules,
+                    )
+                },
+            )
+        }
+        BlockKind::Figure(figure) => {
+            let seq_num = doc_index.figure_by_id.get(&block.id).copied().unwrap_or(1);
+            write_figure_block(
+                writer,
+                figure,
+                block.label.as_deref(),
+                &block.para_id,
+                &block.span,
+                embed_anchors,
+                ctx.project_dir.as_deref(),
+                seq_num,
+                col_width,
+                &ctx.caption_rules,
+                media_registry,
+                || rel_allocator.next_id(),
+                next_bookmark_id,
+                |w, inlines| {
+                    render_inlines_common(
+                        w,
+                        inlines,
+                        None,
+                        None,
+                        false,
+                        false,
+                        doc_index,
+                        math_converter,
+                        cite_ctx,
+                        &ctx.citation_rules,
+                        footnote_registry,
+                        &ctx.caption_rules,
+                    )
+                },
+            )
+        }
+        BlockKind::DisplayMath(math) => {
+            let seq_num = doc_index
+                .equation_by_id
+                .get(&block.id)
+                .copied()
+                .unwrap_or(1);
+            write_display_math_block(
+                writer,
+                math,
+                block.label.as_deref(),
+                &block.para_id,
+                &block.span,
+                embed_anchors,
+                seq_num,
+                col_width,
+                math_converter,
+                next_bookmark_id,
+                diagnostics,
+            )
+        }
+        BlockKind::TocPlaceholder { title, max_level } => {
+            if let Some(ref t) = title {
+                write_simple_heading_like_para(writer, t, SemanticRole::Body, true)?;
+            }
+            let mut p = BytesStart::new("w:p");
+            if embed_anchors {
+                p.push_attribute(("w14:paraId", block.para_id.as_str()));
+                p.push_attribute(("w14:textId", "77777777"));
+            }
+            writer.write_event(Event::Start(p))?;
+            writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+            write_empty_val(writer, "w:pStyle", SemanticRole::Body.style_id())?;
+            write_empty_val(writer, "w:jc", "left")?;
+            writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+            let placeholder = if doc.language.to_ascii_lowercase().starts_with("zh") {
+                "目录（请在 Microsoft Word 中右键“更新域”刷新）"
+            } else {
+                "Table of Contents (right-click and select Update Field in Microsoft Word)"
+            };
+            fields::write_toc_field(writer, *max_level, placeholder)?;
+            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+            Ok(())
+        }
+        BlockKind::BibliographyPlaceholder { title } => {
+            let heading = title.as_deref().unwrap_or_else(|| {
+                if doc.language.to_ascii_lowercase().starts_with("zh") {
+                    "参考文献"
+                } else {
+                    "References"
+                }
+            });
+            write_simple_heading_like_para(writer, heading, SemanticRole::Heading1, false)?;
+            let entries = cite_ctx.render_bibliography(&ctx.citation_rules)?;
+            for (idx, entry_runs) in entries.into_iter().enumerate() {
+                let mut p = BytesStart::new("w:p");
+                if embed_anchors {
+                    let pid = dw_model::deterministic_para_id(&format!("bib:{idx}"), idx);
+                    p.push_attribute(("w14:paraId", pid.as_str()));
+                    p.push_attribute(("w14:textId", "77777777"));
+                }
+                writer.write_event(Event::Start(p))?;
+                writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+                write_empty_val(writer, "w:pStyle", SemanticRole::Bibliography.style_id())?;
+                let mut ind = BytesStart::new("w:ind");
+                ind.push_attribute(("w:left", "420"));
+                ind.push_attribute(("w:hanging", "420"));
+                writer.write_event(Event::Empty(ind))?;
+                writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+                for run in &entry_runs {
+                    write_run(writer, run, None, false, false)?;
+                }
+                writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+            }
+            Ok(())
+        }
+        BlockKind::Heading { .. }
+        | BlockKind::Paragraph
+        | BlockKind::ListItem { .. }
+        | BlockKind::BlockQuote => {
+            let node_patch = styles.node_patch(block.label.as_deref(), &block.id);
+
+            let mut p = BytesStart::new("w:p");
+            if embed_anchors {
+                p.push_attribute(("w14:paraId", block.para_id.as_str()));
+                p.push_attribute(("w14:textId", "77777777"));
+            }
+            writer.write_event(Event::Start(p))?;
+
+            writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+            write_empty_val(writer, "w:pStyle", block.role.style_id())?;
+            if let Some(ref patch) = node_patch {
+                write_node_ppr_overrides(writer, patch)?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+
+            let bookmark_id = if embed_anchors {
+                block.label.as_ref().map(|label| {
+                    let id = *next_bookmark_id;
+                    *next_bookmark_id += 1;
+                    let name = sanitize_bookmark_name(label);
+                    (id, name)
+                })
+            } else {
+                None
+            };
+
+            if let Some((id, ref name)) = bookmark_id {
+                fields::write_bookmark_start(writer, id, name)?;
+            }
+
+            if let BlockKind::ListItem {
+                ordered,
+                index,
+                level,
+            } = &block.kind
+            {
+                let indent = "  ".repeat(usize::from(*level));
+                let marker = if *ordered {
+                    format!("{indent}{}. ", index.unwrap_or(1))
+                } else {
+                    format!("{indent}• ")
+                };
+                write_run(
+                    writer,
+                    &TextRun::plain(marker),
+                    node_patch.as_ref(),
+                    false,
+                    false,
+                )?;
+            }
+
+            render_inlines_common(
+                writer,
+                &block.inlines,
+                node_patch.as_ref(),
+                None,
+                false,
+                false,
+                doc_index,
+                math_converter,
+                cite_ctx,
+                &ctx.citation_rules,
+                footnote_registry,
+                &ctx.caption_rules,
+            )?;
+
+            if let Some((id, _)) = bookmark_id {
+                fields::write_bookmark_end(writer, id)?;
+            }
+
+            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+            Ok(())
+        }
     }
+}
 
-    let node_patch = styles.node_patch(block.label.as_deref(), &block.id);
-
-    let mut p = BytesStart::new("w:p");
-    if embed_anchors {
-        p.push_attribute(("w14:paraId", block.para_id.as_str()));
-        p.push_attribute(("w14:textId", "77777777"));
-    }
-    writer.write_event(Event::Start(p))?;
-
-    // Paragraph properties reference native Word style; alignment comes from `styles.xml`
-    // unless overridden specifically on this node.
+fn write_simple_heading_like_para(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    text: &str,
+    role: SemanticRole,
+    force_bold: bool,
+) -> Result<(), OoxmlError> {
+    writer.write_event(Event::Start(BytesStart::new("w:p")))?;
     writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
-    write_empty_val(writer, "w:pStyle", block.role.style_id())?;
-    if let Some(ref patch) = node_patch {
-        write_node_ppr_overrides(writer, patch)?;
-    }
+    write_empty_val(writer, "w:pStyle", role.style_id())?;
     writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
-
-    let bookmark_id = if embed_anchors {
-        block.label.as_ref().map(|label| {
-            let id = *next_bookmark_id;
-            *next_bookmark_id += 1;
-            let name = sanitize_bookmark_name(label);
-            (id, name)
-        })
-    } else {
-        None
-    };
-
-    if let Some((id, ref name)) = bookmark_id {
-        let mut bm_start = BytesStart::new("w:bookmarkStart");
-        bm_start.push_attribute(("w:id", id.to_string().as_str()));
-        bm_start.push_attribute(("w:name", name.as_str()));
-        writer.write_event(Event::Empty(bm_start))?;
-    }
-
-    for run in block.text_runs() {
-        write_run(writer, run, node_patch.as_ref())?;
-    }
-
-    if let Some((id, _)) = bookmark_id {
-        let mut bm_end = BytesStart::new("w:bookmarkEnd");
-        bm_end.push_attribute(("w:id", id.to_string().as_str()));
-        writer.write_event(Event::Empty(bm_end))?;
-    }
-
+    write_run(writer, &TextRun::plain(text), None, force_bold, false)?;
     writer.write_event(Event::End(BytesEnd::new("w:p")))?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inlines_common(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    inlines: &[InlineNode],
+    node_patch: Option<&RoleStylePatch>,
+    _unused: Option<()>,
+    force_bold: bool,
+    force_underline: bool,
+    doc_index: &DocumentIndex,
+    math_converter: &dyn MathConverter,
+    cite_ctx: &mut CitationContext<'_>,
+    citation_rules: &CitationRules,
+    footnote_registry: &mut FootnoteRegistry,
+    caption_rules: &CaptionRules,
+) -> Result<(), OoxmlError> {
+    for node in inlines {
+        match node {
+            InlineNode::Text(run) => {
+                write_run(writer, run, node_patch, force_bold, force_underline)?;
+            }
+            InlineNode::InlineMath(math) => {
+                let res = math_converter.convert(&math.latex, MathDisplayMode::Inline)?;
+                write_omml_raw(writer, &res.omml_xml)?;
+            }
+            InlineNode::Citation(group) => {
+                let runs = cite_ctx.format_citation_group(group, citation_rules)?;
+                for run in &runs {
+                    write_run(writer, run, node_patch, force_bold, force_underline)?;
+                }
+            }
+            InlineNode::CrossRef(xref) => {
+                let cached =
+                    format_crossref_cache(&xref.target_label, xref.kind, doc_index, caption_rules);
+                fields::write_ref_field(writer, &xref.target_label, &cached, node_patch)?;
+            }
+            InlineNode::FootnoteRef(fref) => {
+                let id = footnote_registry.register_ref(&fref.id)?;
+                write_footnote_reference(writer, id)?;
+            }
+            InlineNode::LineBreak => {
+                writer.write_event(Event::Start(BytesStart::new("w:r")))?;
+                writer.write_event(Event::Empty(BytesStart::new("w:br")))?;
+                writer.write_event(Event::End(BytesEnd::new("w:r")))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_crossref_cache(
+    label: &str,
+    kind: CrossRefTargetKind,
+    doc_index: &DocumentIndex,
+    caption_rules: &CaptionRules,
+) -> String {
+    match doc_index.label_display.get(label) {
+        Some(num) => match kind {
+            CrossRefTargetKind::Figure => format!("{} {num}", caption_rules.figure_prefix),
+            CrossRefTargetKind::Table => format!("{} {num}", caption_rules.table_prefix),
+            CrossRefTargetKind::Equation => format!("式 {num}"),
+            CrossRefTargetKind::Section => num.clone(),
+            _ => num.clone(),
+        },
+        None => label.to_string(),
+    }
 }
 
 fn write_node_ppr_overrides(
@@ -825,17 +1943,21 @@ fn write_run(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     run: &TextRun,
     node_patch: Option<&RoleStylePatch>,
+    force_bold: bool,
+    force_underline: bool,
 ) -> Result<(), OoxmlError> {
     let segments: Vec<&str> = run.text.split('\n').collect();
     for (idx, seg) in segments.iter().enumerate() {
         writer.write_event(Event::Start(BytesStart::new("w:r")))?;
 
-        let has_inline_props = run.style.bold
+        let is_bold = run.style.bold || force_bold;
+        let is_underline = run.style.underline || force_underline;
+        let has_inline_props = is_bold
             || run.style.italic
             || run.style.code
             || run.style.superscript
             || run.style.subscript
-            || run.style.underline
+            || is_underline
             || run.style.strikethrough
             || run.style.small_caps
             || run.style.color.is_some();
@@ -883,7 +2005,7 @@ fn write_run(
                 }
             }
 
-            if run.style.bold {
+            if is_bold {
                 writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
             } else if let Some(b) = node_patch.and_then(|p| p.bold) {
                 write_empty_val(writer, "w:b", if b { "1" } else { "0" })?;
@@ -920,7 +2042,7 @@ fn write_run(
                 shd.push_attribute(("w:fill", "F2F2F2"));
                 writer.write_event(Event::Empty(shd))?;
             }
-            if run.style.underline {
+            if is_underline {
                 write_empty_val(writer, "w:u", "single")?;
             }
             if run.style.superscript {
@@ -945,29 +2067,6 @@ fn write_run(
         writer.write_event(Event::End(BytesEnd::new("w:r")))?;
     }
     Ok(())
-}
-
-/// Converts a label into a Word-safe bookmark name (<= 40 chars, ASCII identifier).
-/// Long labels receive a deterministic 6-hex-digit suffix so truncation never collides.
-fn sanitize_bookmark_name(label: &str) -> String {
-    let mut name = String::from("dw_");
-    for ch in label.chars() {
-        if ch.is_ascii_alphanumeric() {
-            name.push(ch);
-        } else {
-            name.push('_');
-        }
-    }
-    if name.len() <= 40 {
-        return name;
-    }
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in label.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    name.truncate(33);
-    format!("{name}_{:06x}", hash & 0x00ff_ffff)
 }
 
 fn write_empty_val(
@@ -1106,6 +2205,7 @@ mod tests {
         assert!(styles_xml.contains("w:styleId=\"Abstract\""));
         assert!(styles_xml.contains("w:styleId=\"BlockQuote\""));
         assert!(styles_xml.contains("w:firstLineChars=\"200\""));
+        assert!(styles_xml.contains("w:styleId=\"FootnoteReference\""));
     }
 
     #[test]
