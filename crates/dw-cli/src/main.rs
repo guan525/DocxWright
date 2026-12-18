@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use dw_model::{Diagnostic, ProjectConfig};
+use dw_model::{Diagnostic, ProjectConfig, ResolvedStyles};
 use dw_ooxml::{compile_to_docx_bytes, write_docx_atomic, WriteOutcome};
 use dw_source::{load_project_config, load_project_document};
 use serde::Serialize;
@@ -199,7 +199,8 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
         }
     };
 
-    let bytes = match compile_to_docx_bytes(&doc, &config.fonts, config.build.embed_anchors) {
+    let styles = ResolvedStyles::defaults_with_fonts(&config.fonts);
+    let bytes = match compile_to_docx_bytes(&doc, &styles, config.build.embed_anchors) {
         Ok(b) => b,
         Err(err) => {
             print_build_report(

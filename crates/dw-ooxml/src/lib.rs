@@ -1,4 +1,7 @@
-use dw_model::{Block, BlockKind, Document, FontConfig, TextRun};
+use dw_model::{
+    Block, BlockKind, Document, IndentValue, LineSpacing, ResolvedPageConfig, ResolvedStyles,
+    RoleStyle, RoleStylePatch, SemanticRole, TextRun,
+};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
@@ -58,10 +61,10 @@ pub enum WriteOutcome {
     },
 }
 
-/// Compiles a semantic `Document` into complete, valid `.docx` bytes.
+/// Compiles a semantic `Document` into complete, valid `.docx` bytes using resolved semantic styles.
 pub fn compile_to_docx_bytes(
     doc: &Document,
-    fonts: &FontConfig,
+    styles: &ResolvedStyles,
     embed_anchors: bool,
 ) -> Result<Vec<u8>, OoxmlError> {
     let mut buffer = Cursor::new(Vec::new());
@@ -86,7 +89,7 @@ pub fn compile_to_docx_bytes(
             &mut zip,
             "word/styles.xml",
             options,
-            &build_styles_xml(fonts, &doc.language)?,
+            &build_styles_xml(styles, &doc.language)?,
         )?;
         write_part(
             &mut zip,
@@ -98,7 +101,7 @@ pub fn compile_to_docx_bytes(
             &mut zip,
             "word/document.xml",
             options,
-            &build_document_xml(&doc.blocks, embed_anchors)?,
+            &build_document_xml(&doc.blocks, styles, embed_anchors)?,
         )?;
         write_part(
             &mut zip,
@@ -376,7 +379,7 @@ fn build_core_props_xml(title: &str, language: &str) -> Result<Vec<u8>, OoxmlErr
     Ok(writer.into_inner().into_inner())
 }
 
-fn build_styles_xml(fonts: &FontConfig, language: &str) -> Result<Vec<u8>, OoxmlError> {
+fn build_styles_xml(styles: &ResolvedStyles, language: &str) -> Result<Vec<u8>, OoxmlError> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     writer.write_event(Event::Decl(BytesDecl::new(
         "1.0",
@@ -384,95 +387,223 @@ fn build_styles_xml(fonts: &FontConfig, language: &str) -> Result<Vec<u8>, Ooxml
         Some("yes"),
     )))?;
 
-    let mut styles = BytesStart::new("w:styles");
-    styles.push_attribute((
+    let mut root = BytesStart::new("w:styles");
+    root.push_attribute((
         "xmlns:w",
         "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     ));
-    writer.write_event(Event::Start(styles))?;
+    writer.write_event(Event::Start(root))?;
+
+    let body = styles.role(SemanticRole::Body);
 
     // docDefaults
     writer.write_event(Event::Start(BytesStart::new("w:docDefaults")))?;
     writer.write_event(Event::Start(BytesStart::new("w:rPrDefault")))?;
-    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
-    let mut rfonts = BytesStart::new("w:rFonts");
-    rfonts.push_attribute(("w:ascii", fonts.ascii.as_str()));
-    rfonts.push_attribute(("w:hAnsi", fonts.ascii.as_str()));
-    rfonts.push_attribute(("w:eastAsia", fonts.east_asia.as_str()));
-    rfonts.push_attribute(("w:cs", fonts.ascii.as_str()));
-    writer.write_event(Event::Empty(rfonts))?;
-    write_empty_val(&mut writer, "w:sz", &fonts.body_size_half_pt.to_string())?;
-    write_empty_val(&mut writer, "w:szCs", &fonts.body_size_half_pt.to_string())?;
-    let mut lang = BytesStart::new("w:lang");
-    lang.push_attribute(("w:val", "en-US"));
-    lang.push_attribute(("w:eastAsia", language));
-    writer.write_event(Event::Empty(lang))?;
-    writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
+    write_role_rpr(&mut writer, body, Some(language), false)?;
     writer.write_event(Event::End(BytesEnd::new("w:rPrDefault")))?;
 
     writer.write_event(Event::Start(BytesStart::new("w:pPrDefault")))?;
     writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
-    let mut spacing = BytesStart::new("w:spacing");
-    spacing.push_attribute(("w:after", "120"));
-    spacing.push_attribute(("w:line", "300"));
-    spacing.push_attribute(("w:lineRule", "auto"));
-    writer.write_event(Event::Empty(spacing))?;
+    write_spacing(&mut writer, body)?;
     writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
     writer.write_event(Event::End(BytesEnd::new("w:pPrDefault")))?;
     writer.write_event(Event::End(BytesEnd::new("w:docDefaults")))?;
 
-    // Normal style
-    let mut normal = BytesStart::new("w:style");
-    normal.push_attribute(("w:type", "paragraph"));
-    normal.push_attribute(("w:default", "1"));
-    normal.push_attribute(("w:styleId", "Normal"));
-    writer.write_event(Event::Start(normal))?;
-    write_empty_val(&mut writer, "w:name", "Normal")?;
-    writer.write_event(Event::Empty(BytesStart::new("w:qFormat")))?;
-    writer.write_event(Event::End(BytesEnd::new("w:style")))?;
-
-    // Heading1 .. Heading6 styles with outline levels for Word Navigation Pane
-    let heading_specs = [
-        (1, "Heading1", "heading 1", 32, 240, 120),
-        (2, "Heading2", "heading 2", 28, 200, 100),
-        (3, "Heading3", "heading 3", 24, 160, 80),
-        (4, "Heading4", "heading 4", 24, 120, 60),
-        (5, "Heading5", "heading 5", 22, 100, 40),
-        (6, "Heading6", "heading 6", 20, 80, 40),
-    ];
-    for (lvl, style_id, name, size_half_pt, before, after) in heading_specs {
-        let mut style = BytesStart::new("w:style");
-        style.push_attribute(("w:type", "paragraph"));
-        style.push_attribute(("w:styleId", style_id));
-        writer.write_event(Event::Start(style))?;
-        write_empty_val(&mut writer, "w:name", name)?;
-        write_empty_val(&mut writer, "w:basedOn", "Normal")?;
-        write_empty_val(&mut writer, "w:next", "Normal")?;
-        writer.write_event(Event::Empty(BytesStart::new("w:qFormat")))?;
-
-        writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
-        writer.write_event(Event::Empty(BytesStart::new("w:keepNext")))?;
-        let mut sp = BytesStart::new("w:spacing");
-        sp.push_attribute(("w:before", before.to_string().as_str()));
-        sp.push_attribute(("w:after", after.to_string().as_str()));
-        writer.write_event(Event::Empty(sp))?;
-        write_empty_val(&mut writer, "w:outlineLvl", &(lvl - 1).to_string())?;
-        writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
-
-        writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
-        writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
-        write_empty_val(&mut writer, "w:sz", &size_half_pt.to_string())?;
-        write_empty_val(&mut writer, "w:szCs", &size_half_pt.to_string())?;
-        writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
-
-        writer.write_event(Event::End(BytesEnd::new("w:style")))?;
+    // Emit Normal first (default paragraph style), then every other semantic role.
+    write_role_style(&mut writer, SemanticRole::Body, body, true)?;
+    for &role in SemanticRole::all_style_roles() {
+        if role == SemanticRole::Body {
+            continue;
+        }
+        write_role_style(&mut writer, role, styles.role(role), false)?;
     }
 
     writer.write_event(Event::End(BytesEnd::new("w:styles")))?;
     Ok(writer.into_inner().into_inner())
 }
 
-fn build_document_xml(blocks: &[Block], embed_anchors: bool) -> Result<Vec<u8>, OoxmlError> {
+fn write_role_style(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    role: SemanticRole,
+    style: &RoleStyle,
+    is_default: bool,
+) -> Result<(), OoxmlError> {
+    let mut elem = BytesStart::new("w:style");
+    elem.push_attribute(("w:type", "paragraph"));
+    if is_default {
+        elem.push_attribute(("w:default", "1"));
+    }
+    elem.push_attribute(("w:styleId", role.style_id()));
+    writer.write_event(Event::Start(elem))?;
+
+    write_empty_val(writer, "w:name", ooxml_style_name(role))?;
+    if !is_default {
+        write_empty_val(writer, "w:basedOn", "Normal")?;
+        if role.heading_level().is_some() {
+            write_empty_val(writer, "w:next", "Normal")?;
+        }
+    }
+    if is_default || role.heading_level().is_some() {
+        writer.write_event(Event::Empty(BytesStart::new("w:qFormat")))?;
+    }
+
+    // Paragraph properties strictly following CT_PPrBase element order.
+    writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+    if style.keep_next {
+        writer.write_event(Event::Empty(BytesStart::new("w:keepNext")))?;
+    } else if !is_default {
+        write_empty_val(writer, "w:keepNext", "0")?;
+    }
+    write_empty_val(
+        writer,
+        "w:widowControl",
+        if style.widow_control { "1" } else { "0" },
+    )?;
+    write_spacing(writer, style)?;
+    write_indent(writer, style)?;
+    write_empty_val(writer, "w:jc", style.alignment.as_ooxml())?;
+    if let Some(lvl) = role.heading_level() {
+        write_empty_val(writer, "w:outlineLvl", &(lvl - 1).to_string())?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+
+    write_role_rpr(writer, style, None, true)?;
+
+    writer.write_event(Event::End(BytesEnd::new("w:style")))?;
+    Ok(())
+}
+
+fn ooxml_style_name(role: SemanticRole) -> &'static str {
+    match role {
+        SemanticRole::Heading1 => "heading 1",
+        SemanticRole::Heading2 => "heading 2",
+        SemanticRole::Heading3 => "heading 3",
+        SemanticRole::Heading4 => "heading 4",
+        SemanticRole::Heading5 => "heading 5",
+        SemanticRole::Heading6 => "heading 6",
+        SemanticRole::Body => "Normal",
+        SemanticRole::Abstract => "Abstract",
+        SemanticRole::Highlights => "Highlights",
+        SemanticRole::Credit => "Credit",
+        SemanticRole::Acknowledgments => "Acknowledgments",
+        SemanticRole::Biographies => "Biographies",
+        SemanticRole::BlockQuote => "BlockQuote",
+        SemanticRole::ListItem => "ListItem",
+        SemanticRole::CaptionFigure => "CaptionFigure",
+        SemanticRole::CaptionTable => "CaptionTable",
+        SemanticRole::Footnote => "FootnoteText",
+        SemanticRole::Bibliography => "Bibliography",
+    }
+}
+
+fn write_spacing(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    style: &RoleStyle,
+) -> Result<(), OoxmlError> {
+    let mut sp = BytesStart::new("w:spacing");
+    sp.push_attribute((
+        "w:before",
+        style.space_before.twips.max(0).to_string().as_str(),
+    ));
+    sp.push_attribute((
+        "w:after",
+        style.space_after.twips.max(0).to_string().as_str(),
+    ));
+    match style.line_spacing {
+        LineSpacing::Multiple { lines_240ths } => {
+            sp.push_attribute(("w:line", lines_240ths.to_string().as_str()));
+            sp.push_attribute(("w:lineRule", "auto"));
+        }
+        LineSpacing::Exact { twips } => {
+            sp.push_attribute(("w:line", twips.to_string().as_str()));
+            sp.push_attribute(("w:lineRule", "exact"));
+        }
+        LineSpacing::AtLeast { twips } => {
+            sp.push_attribute(("w:line", twips.to_string().as_str()));
+            sp.push_attribute(("w:lineRule", "atLeast"));
+        }
+    }
+    writer.write_event(Event::Empty(sp))?;
+    Ok(())
+}
+
+fn write_indent(writer: &mut Writer<Cursor<Vec<u8>>>, style: &RoleStyle) -> Result<(), OoxmlError> {
+    let mut ind = BytesStart::new("w:ind");
+    ind.push_attribute((
+        "w:left",
+        style.left_indent.twips.max(0).to_string().as_str(),
+    ));
+    ind.push_attribute((
+        "w:right",
+        style.right_indent.twips.max(0).to_string().as_str(),
+    ));
+    match style.first_line_indent {
+        IndentValue::Chars(hundredths) => {
+            if hundredths > 0 {
+                ind.push_attribute(("w:firstLineChars", hundredths.to_string().as_str()));
+            } else {
+                ind.push_attribute(("w:firstLine", "0"));
+            }
+        }
+        IndentValue::Length(len) => {
+            ind.push_attribute(("w:firstLine", len.twips.max(0).to_string().as_str()));
+        }
+    }
+    writer.write_event(Event::Empty(ind))?;
+    Ok(())
+}
+
+fn write_role_rpr(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    style: &RoleStyle,
+    east_asia_lang: Option<&str>,
+    explicit_toggle_off: bool,
+) -> Result<(), OoxmlError> {
+    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
+    let mut rfonts = BytesStart::new("w:rFonts");
+    rfonts.push_attribute(("w:ascii", style.font_ascii.as_str()));
+    rfonts.push_attribute(("w:hAnsi", style.font_h_ansi.as_str()));
+    rfonts.push_attribute(("w:eastAsia", style.font_east_asia.as_str()));
+    rfonts.push_attribute(("w:cs", style.font_cs.as_str()));
+    writer.write_event(Event::Empty(rfonts))?;
+
+    if style.bold {
+        writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
+    } else if explicit_toggle_off {
+        write_empty_val(writer, "w:b", "0")?;
+    }
+    if style.italic {
+        writer.write_event(Event::Empty(BytesStart::new("w:i")))?;
+    } else if explicit_toggle_off {
+        write_empty_val(writer, "w:i", "0")?;
+    }
+    if style.small_caps {
+        writer.write_event(Event::Empty(BytesStart::new("w:smallCaps")))?;
+    } else if explicit_toggle_off {
+        write_empty_val(writer, "w:smallCaps", "0")?;
+    }
+    if let Some(ref color) = style.color {
+        write_empty_val(writer, "w:color", color.as_str())?;
+    }
+    write_empty_val(writer, "w:sz", &style.size_half_pt.to_string())?;
+    write_empty_val(writer, "w:szCs", &style.size_half_pt.to_string())?;
+
+    if let Some(lang_ea) = east_asia_lang {
+        let mut lang = BytesStart::new("w:lang");
+        lang.push_attribute(("w:val", "en-US"));
+        lang.push_attribute(("w:eastAsia", lang_ea));
+        writer.write_event(Event::Empty(lang))?;
+    }
+
+    writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
+    Ok(())
+}
+
+fn build_document_xml(
+    blocks: &[Block],
+    styles: &ResolvedStyles,
+    embed_anchors: bool,
+) -> Result<Vec<u8>, OoxmlError> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     writer.write_event(Event::Decl(BytesDecl::new(
         "1.0",
@@ -500,37 +631,79 @@ fn build_document_xml(blocks: &[Block], embed_anchors: bool) -> Result<Vec<u8>, 
 
     let mut next_bookmark_id: usize = 1;
     for block in blocks {
-        write_block(&mut writer, block, embed_anchors, &mut next_bookmark_id)?;
+        write_block(
+            &mut writer,
+            block,
+            styles,
+            embed_anchors,
+            &mut next_bookmark_id,
+        )?;
     }
 
-    // Standard A4 section with 1 inch (1440 twips) margins
-    writer.write_event(Event::Start(BytesStart::new("w:sectPr")))?;
-    let mut pg_sz = BytesStart::new("w:pgSz");
-    pg_sz.push_attribute(("w:w", "11906"));
-    pg_sz.push_attribute(("w:h", "16838"));
-    writer.write_event(Event::Empty(pg_sz))?;
-    let mut pg_mar = BytesStart::new("w:pgMar");
-    pg_mar.push_attribute(("w:top", "1440"));
-    pg_mar.push_attribute(("w:right", "1440"));
-    pg_mar.push_attribute(("w:bottom", "1440"));
-    pg_mar.push_attribute(("w:left", "1440"));
-    pg_mar.push_attribute(("w:header", "851"));
-    pg_mar.push_attribute(("w:footer", "992"));
-    pg_mar.push_attribute(("w:gutter", "0"));
-    writer.write_event(Event::Empty(pg_mar))?;
-    writer.write_event(Event::End(BytesEnd::new("w:sectPr")))?;
+    write_sect_pr(&mut writer, &styles.page)?;
 
     writer.write_event(Event::End(BytesEnd::new("w:body")))?;
     writer.write_event(Event::End(BytesEnd::new("w:document")))?;
     Ok(writer.into_inner().into_inner())
 }
 
+fn write_sect_pr(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    page: &ResolvedPageConfig,
+) -> Result<(), OoxmlError> {
+    writer.write_event(Event::Start(BytesStart::new("w:sectPr")))?;
+    let (w, h) = page.paper_size.dimensions_twips();
+    let mut pg_sz = BytesStart::new("w:pgSz");
+    pg_sz.push_attribute(("w:w", w.to_string().as_str()));
+    pg_sz.push_attribute(("w:h", h.to_string().as_str()));
+    writer.write_event(Event::Empty(pg_sz))?;
+
+    let m = &page.margins;
+    let mut pg_mar = BytesStart::new("w:pgMar");
+    pg_mar.push_attribute(("w:top", m.top.twips.max(0).to_string().as_str()));
+    pg_mar.push_attribute(("w:right", m.right.twips.max(0).to_string().as_str()));
+    pg_mar.push_attribute(("w:bottom", m.bottom.twips.max(0).to_string().as_str()));
+    pg_mar.push_attribute(("w:left", m.left.twips.max(0).to_string().as_str()));
+    pg_mar.push_attribute(("w:header", m.header.twips.max(0).to_string().as_str()));
+    pg_mar.push_attribute(("w:footer", m.footer.twips.max(0).to_string().as_str()));
+    pg_mar.push_attribute(("w:gutter", m.gutter.twips.max(0).to_string().as_str()));
+    writer.write_event(Event::Empty(pg_mar))?;
+
+    let cols = page.columns.clamp(1, 4);
+    let mut cols_elem = BytesStart::new("w:cols");
+    if cols > 1 {
+        cols_elem.push_attribute(("w:num", cols.to_string().as_str()));
+    }
+    cols_elem.push_attribute(("w:space", page.column_gap.twips.max(0).to_string().as_str()));
+    writer.write_event(Event::Empty(cols_elem))?;
+
+    if page.line_numbers {
+        let mut ln = BytesStart::new("w:lnNumType");
+        ln.push_attribute(("w:countBy", "1"));
+        ln.push_attribute(("w:restart", "continuous"));
+        writer.write_event(Event::Empty(ln))?;
+    }
+
+    writer.write_event(Event::End(BytesEnd::new("w:sectPr")))?;
+    Ok(())
+}
+
 fn write_block(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     block: &Block,
+    styles: &ResolvedStyles,
     embed_anchors: bool,
     next_bookmark_id: &mut usize,
 ) -> Result<(), OoxmlError> {
+    if let BlockKind::Slot { children, .. } = &block.kind {
+        for child in children {
+            write_block(writer, child, styles, embed_anchors, next_bookmark_id)?;
+        }
+        return Ok(());
+    }
+
+    let node_patch = styles.node_patch(block.label.as_deref(), &block.id);
+
     let mut p = BytesStart::new("w:p");
     if embed_anchors {
         p.push_attribute(("w14:paraId", block.para_id.as_str()));
@@ -538,10 +711,12 @@ fn write_block(
     }
     writer.write_event(Event::Start(p))?;
 
+    // Paragraph properties reference native Word style; alignment comes from `styles.xml`
+    // unless overridden specifically on this node.
     writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
     write_empty_val(writer, "w:pStyle", block.role.style_id())?;
-    if matches!(block.kind, BlockKind::Paragraph) {
-        write_empty_val(writer, "w:jc", "both")?;
+    if let Some(ref patch) = node_patch {
+        write_node_ppr_overrides(writer, patch)?;
     }
     writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
 
@@ -564,7 +739,7 @@ fn write_block(
     }
 
     for run in block.text_runs() {
-        write_run(writer, run)?;
+        write_run(writer, run, node_patch.as_ref())?;
     }
 
     if let Some((id, _)) = bookmark_id {
@@ -577,17 +752,106 @@ fn write_block(
     Ok(())
 }
 
-fn write_run(writer: &mut Writer<Cursor<Vec<u8>>>, run: &TextRun) -> Result<(), OoxmlError> {
+fn write_node_ppr_overrides(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    patch: &RoleStylePatch,
+) -> Result<(), OoxmlError> {
+    if let Some(keep_next) = patch.keep_next {
+        write_empty_val(writer, "w:keepNext", if keep_next { "1" } else { "0" })?;
+    }
+    if let Some(widow) = patch.widow_control {
+        write_empty_val(writer, "w:widowControl", if widow { "1" } else { "0" })?;
+    }
+    if patch.space_before.is_some() || patch.space_after.is_some() || patch.line_spacing.is_some() {
+        let mut sp = BytesStart::new("w:spacing");
+        if let Some(before) = patch.space_before {
+            sp.push_attribute(("w:before", before.twips.max(0).to_string().as_str()));
+        }
+        if let Some(after) = patch.space_after {
+            sp.push_attribute(("w:after", after.twips.max(0).to_string().as_str()));
+        }
+        if let Some(ls) = patch.line_spacing {
+            match ls {
+                LineSpacing::Multiple { lines_240ths } => {
+                    sp.push_attribute(("w:line", lines_240ths.to_string().as_str()));
+                    sp.push_attribute(("w:lineRule", "auto"));
+                }
+                LineSpacing::Exact { twips } => {
+                    sp.push_attribute(("w:line", twips.to_string().as_str()));
+                    sp.push_attribute(("w:lineRule", "exact"));
+                }
+                LineSpacing::AtLeast { twips } => {
+                    sp.push_attribute(("w:line", twips.to_string().as_str()));
+                    sp.push_attribute(("w:lineRule", "atLeast"));
+                }
+            }
+        }
+        writer.write_event(Event::Empty(sp))?;
+    }
+    if patch.left_indent.is_some()
+        || patch.right_indent.is_some()
+        || patch.first_line_indent.is_some()
+    {
+        let mut ind = BytesStart::new("w:ind");
+        if let Some(left) = patch.left_indent {
+            ind.push_attribute(("w:left", left.twips.max(0).to_string().as_str()));
+        }
+        if let Some(right) = patch.right_indent {
+            ind.push_attribute(("w:right", right.twips.max(0).to_string().as_str()));
+        }
+        if let Some(first) = patch.first_line_indent {
+            match first {
+                IndentValue::Chars(hundredths) => {
+                    if hundredths > 0 {
+                        ind.push_attribute(("w:firstLineChars", hundredths.to_string().as_str()));
+                    } else {
+                        ind.push_attribute(("w:firstLine", "0"));
+                    }
+                }
+                IndentValue::Length(len) => {
+                    ind.push_attribute(("w:firstLine", len.twips.max(0).to_string().as_str()));
+                }
+            }
+        }
+        writer.write_event(Event::Empty(ind))?;
+    }
+    if let Some(align) = patch.alignment {
+        write_empty_val(writer, "w:jc", align.as_ooxml())?;
+    }
+    Ok(())
+}
+
+fn write_run(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    run: &TextRun,
+    node_patch: Option<&RoleStylePatch>,
+) -> Result<(), OoxmlError> {
     let segments: Vec<&str> = run.text.split('\n').collect();
     for (idx, seg) in segments.iter().enumerate() {
         writer.write_event(Event::Start(BytesStart::new("w:r")))?;
 
-        let has_props = run.style.bold
+        let has_inline_props = run.style.bold
             || run.style.italic
             || run.style.code
             || run.style.superscript
-            || run.style.subscript;
-        if has_props {
+            || run.style.subscript
+            || run.style.underline
+            || run.style.strikethrough
+            || run.style.small_caps
+            || run.style.color.is_some();
+        let has_node_rpr = node_patch.is_some_and(|p| {
+            p.font_ascii.is_some()
+                || p.font_h_ansi.is_some()
+                || p.font_east_asia.is_some()
+                || p.font_cs.is_some()
+                || p.size_half_pt.is_some()
+                || p.bold.is_some()
+                || p.italic.is_some()
+                || p.small_caps.is_some()
+                || p.color.is_some()
+        });
+
+        if has_inline_props || has_node_rpr {
             writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
             if run.style.code {
                 let mut rfonts = BytesStart::new("w:rFonts");
@@ -596,17 +860,68 @@ fn write_run(writer: &mut Writer<Cursor<Vec<u8>>>, run: &TextRun) -> Result<(), 
                 rfonts.push_attribute(("w:eastAsia", "Consolas"));
                 rfonts.push_attribute(("w:cs", "Consolas"));
                 writer.write_event(Event::Empty(rfonts))?;
+            } else if let Some(patch) = node_patch {
+                if patch.font_ascii.is_some()
+                    || patch.font_h_ansi.is_some()
+                    || patch.font_east_asia.is_some()
+                    || patch.font_cs.is_some()
+                {
+                    let mut rfonts = BytesStart::new("w:rFonts");
+                    if let Some(ref f) = patch.font_ascii {
+                        rfonts.push_attribute(("w:ascii", f.as_str()));
+                    }
+                    if let Some(ref f) = patch.font_h_ansi {
+                        rfonts.push_attribute(("w:hAnsi", f.as_str()));
+                    }
+                    if let Some(ref f) = patch.font_east_asia {
+                        rfonts.push_attribute(("w:eastAsia", f.as_str()));
+                    }
+                    if let Some(ref f) = patch.font_cs {
+                        rfonts.push_attribute(("w:cs", f.as_str()));
+                    }
+                    writer.write_event(Event::Empty(rfonts))?;
+                }
+            }
+
+            if run.style.bold {
+                writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
+            } else if let Some(b) = node_patch.and_then(|p| p.bold) {
+                write_empty_val(writer, "w:b", if b { "1" } else { "0" })?;
+            }
+            if run.style.italic {
+                writer.write_event(Event::Empty(BytesStart::new("w:i")))?;
+            } else if let Some(i) = node_patch.and_then(|p| p.italic) {
+                write_empty_val(writer, "w:i", if i { "1" } else { "0" })?;
+            }
+            if run.style.small_caps {
+                writer.write_event(Event::Empty(BytesStart::new("w:smallCaps")))?;
+            } else if let Some(sc) = node_patch.and_then(|p| p.small_caps) {
+                write_empty_val(writer, "w:smallCaps", if sc { "1" } else { "0" })?;
+            }
+            if run.style.strikethrough {
+                writer.write_event(Event::Empty(BytesStart::new("w:strike")))?;
+            }
+            if let Some(color) = run
+                .style
+                .color
+                .as_ref()
+                .or_else(|| node_patch.and_then(|p| p.color.as_ref()))
+            {
+                write_empty_val(writer, "w:color", color.as_str())?;
+            }
+            if let Some(sz) = node_patch.and_then(|p| p.size_half_pt) {
+                write_empty_val(writer, "w:sz", &sz.to_string())?;
+                write_empty_val(writer, "w:szCs", &sz.to_string())?;
+            }
+            if run.style.code {
                 let mut shd = BytesStart::new("w:shd");
                 shd.push_attribute(("w:val", "clear"));
                 shd.push_attribute(("w:color", "auto"));
                 shd.push_attribute(("w:fill", "F2F2F2"));
                 writer.write_event(Event::Empty(shd))?;
             }
-            if run.style.bold {
-                writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
-            }
-            if run.style.italic {
-                writer.write_event(Event::Empty(BytesStart::new("w:i")))?;
+            if run.style.underline {
+                write_empty_val(writer, "w:u", "single")?;
             }
             if run.style.superscript {
                 write_empty_val(writer, "w:vertAlign", "superscript")?;
@@ -632,6 +947,8 @@ fn write_run(writer: &mut Writer<Cursor<Vec<u8>>>, run: &TextRun) -> Result<(), 
     Ok(())
 }
 
+/// Converts a label into a Word-safe bookmark name (<= 40 chars, ASCII identifier).
+/// Long labels receive a deterministic 6-hex-digit suffix so truncation never collides.
 fn sanitize_bookmark_name(label: &str) -> String {
     let mut name = String::from("dw_");
     for ch in label.chars() {
@@ -641,8 +958,16 @@ fn sanitize_bookmark_name(label: &str) -> String {
             name.push('_');
         }
     }
-    name.truncate(40);
-    name
+    if name.len() <= 40 {
+        return name;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in label.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    name.truncate(33);
+    format!("{name}_{:06x}", hash & 0x00ff_ffff)
 }
 
 fn write_empty_val(
@@ -670,7 +995,10 @@ fn write_text_element(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dw_model::{deterministic_para_id, InlineNode, RunStyle, SemanticRole, SourceSpan};
+    use dw_model::{
+        deterministic_para_id, FontConfig, InlineNode, RgbColor, RunStyle, SourceSpan,
+        SpecialSlotKind, TextAlignment,
+    };
 
     fn sample_doc() -> Document {
         Document {
@@ -687,8 +1015,30 @@ mod tests {
                     span: SourceSpan::new("01.md", 1, 1),
                 },
                 Block {
-                    id: "blk-0002".to_string(),
-                    para_id: deterministic_para_id("01.md", 1),
+                    id: "slot-abstract-0002".to_string(),
+                    para_id: deterministic_para_id("slot-abstract", 1),
+                    role: SemanticRole::Abstract,
+                    kind: BlockKind::Slot {
+                        slot_kind: SpecialSlotKind::Abstract,
+                        lang: Some("zh".to_string()),
+                        blind_hide: false,
+                        children: vec![Block {
+                            id: "blk-0003".to_string(),
+                            para_id: deterministic_para_id("abs", 2),
+                            role: SemanticRole::Abstract,
+                            kind: BlockKind::Paragraph,
+                            label: None,
+                            inlines: vec![InlineNode::plain("这是中文摘要。")],
+                            span: SourceSpan::new("01.md", 4, 1),
+                        }],
+                    },
+                    label: None,
+                    inlines: Vec::new(),
+                    span: SourceSpan::new("01.md", 3, 1),
+                },
+                Block {
+                    id: "blk-0004".to_string(),
+                    para_id: deterministic_para_id("01.md", 3),
                     role: SemanticRole::Body,
                     kind: BlockKind::Paragraph,
                     label: None,
@@ -703,7 +1053,7 @@ mod tests {
                         ),
                         InlineNode::plain(" 测试。"),
                     ],
-                    span: SourceSpan::new("01.md", 3, 1),
+                    span: SourceSpan::new("01.md", 7, 1),
                 },
             ],
             ..Document::default()
@@ -711,9 +1061,22 @@ mod tests {
     }
 
     #[test]
-    fn compiles_valid_docx_with_anchors_and_bookmarks() {
+    fn compiles_valid_docx_with_resolved_styles_columns_and_node_overrides() {
         let doc = sample_doc();
-        let bytes = compile_to_docx_bytes(&doc, &FontConfig::default(), true).expect("compile");
+        let mut styles = ResolvedStyles::defaults_with_fonts(&FontConfig::default());
+        styles.page.columns = 2;
+        styles.page.line_numbers = true;
+        styles.roles.get_mut(&SemanticRole::Body).unwrap().alignment = TextAlignment::Left;
+        styles.node_overrides.insert(
+            "sec:intro".to_string(),
+            RoleStylePatch {
+                color: Some(RgbColor("1F4E79".to_string())),
+                alignment: Some(TextAlignment::Center),
+                ..RoleStylePatch::default()
+            },
+        );
+
+        let bytes = compile_to_docx_bytes(&doc, &styles, true).expect("compile");
         let summary = validate_docx_bytes(&bytes).expect("valid zip/xml");
         assert!(summary.entry_count >= 8);
 
@@ -726,7 +1089,32 @@ mod tests {
             .unwrap();
         assert!(doc_xml.contains("w14:paraId="));
         assert!(doc_xml.contains("dw_sec_intro"));
-        assert!(doc_xml.contains("DocxWright"));
+        assert!(doc_xml.contains("1F4E79"));
+        assert!(doc_xml.contains("w:jc w:val=\"center\""));
+        assert!(doc_xml.contains("w:cols w:num=\"2\""));
+        assert!(doc_xml.contains("w:lnNumType"));
+        assert!(doc_xml.contains("这是中文摘要。"));
+        // Normal body paragraph must rely on styles.xml instead of hardcoded `w:jc="both"`.
+        assert!(!doc_xml.contains("w:pStyle w:val=\"Normal\"/><w:jc w:val=\"both\""));
+
+        let mut styles_xml = String::new();
+        archive
+            .by_name("word/styles.xml")
+            .unwrap()
+            .read_to_string(&mut styles_xml)
+            .unwrap();
+        assert!(styles_xml.contains("w:styleId=\"Abstract\""));
+        assert!(styles_xml.contains("w:styleId=\"BlockQuote\""));
+        assert!(styles_xml.contains("w:firstLineChars=\"200\""));
+    }
+
+    #[test]
+    fn long_bookmark_names_stay_bounded_and_unique() {
+        let a = sanitize_bookmark_name("sec:very_long_academic_section_identifier_alpha");
+        let b = sanitize_bookmark_name("sec:very_long_academic_section_identifier_beta");
+        assert_eq!(a.len(), 40);
+        assert_eq!(b.len(), 40);
+        assert_ne!(a, b);
     }
 
     #[test]
@@ -747,7 +1135,8 @@ mod tests {
     fn atomic_write_replaces_and_validates() {
         let dir = std::env::temp_dir().join(format!("dw_test_{}", std::process::id()));
         let target = dir.join("out.docx");
-        let bytes = compile_to_docx_bytes(&sample_doc(), &FontConfig::default(), true).unwrap();
+        let styles = ResolvedStyles::defaults_with_fonts(&FontConfig::default());
+        let bytes = compile_to_docx_bytes(&sample_doc(), &styles, true).unwrap();
         let outcome = write_docx_atomic(&target, &bytes).expect("write ok");
         assert_eq!(
             outcome,
