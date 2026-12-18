@@ -12,12 +12,14 @@
   - 真实 CLI `init → check → build` 生成 `.docx`，经本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 干净打开，识别出 8 个段落与原生样式 `标题 1`。
   - 附带完成：`AGENTS.md`、`.github/workflows/ci.yml`、`docs/ADR-BEST-PRACTICES.md`、`tests/fixtures/README.md` 与版权忽略策略。
 
-## Phase 1：语义寻址、防改错与规则覆盖引擎
-- **目标**：落实语义角色寻址（`heading.level1..6` / `body` / `abstract` / `caption`）、`docxwright.toml` 临时覆盖、`--dry-run` 影响范围预览与基础 `check`。
-- **验收门槛**：
-  - 支持 `style set` 精准改动指定层级并输出受影响节点清单；
-  - 遇到模糊目标（如笼统说改“小标题”）能够枚举候选并拒绝静默误伤；
-  - 不使用任何模板包也能直接编出整洁排版文档。
+## Phase 1：语义寻址、防改错与规则覆盖引擎 — ✅ 已完成（`v0.2.0-phase1`）
+- **目标**：落实语义角色寻址（`heading.level1..6` / `body` / `abstract` / `caption`）、`docxwright.toml` 临时覆盖、`--dry-run` 影响范围预览与基础 `check`，并同时冻结 Phase 2~4 所需的 `dw-model` 公共 IR 契约。
+- **已完成与验收结果**：
+  - `dw-model` 契约冻结（`SCHEMA_VERSION = "1.0"`，仅依赖 `serde`）：拆分为 `diagnostic.rs`、`document.rs`、`academic.rs`、`config.rs`、`template.rs`、`sync.rs`，锁死表格/合并单元格、图片、OMML 公式、脚注、引用与第三方文献域（Zotero/EndNote/NoteExpress）、模板规则包、基线映射、增量视觉质检（ADR-009）、批注与三方合并冲突契约；`Block.runs` 一次性迁移为 `Block.inlines: Vec<InlineNode>`。
+  - `dw-source` 增强：支持 `::: abstract` / `highlights` / `credit` / `acknowledgments` / `biographies` 语义槽位（`E1005` 严格报错）、`>` 引文块、`ensure_unique_para_ids`、4 层规则合并与覆盖强校验（`E2001..E2006` / `W2001`）、中英文模糊目标拦截与候选枚举、以及扩展静态 `check`（`E1006` 空标题、`W1101` 标题跳级、`W1102` 残留占位、`W1103` 低误报中英文标点混用）。
+  - `dw-ooxml` 增强：完整消费 `ResolvedStyles` 渲染 `Normal` / `Heading1..6` / `Abstract` / `BlockQuote` / `ListItem` / `CaptionFigure` / `CaptionTable` 等原生样式、动态页尺寸/边距/分栏/行号、单节点覆盖与长书签哈希防截断冲突。
+  - `dw-cli` 增强：新增 `outline`、`style set|list|unset`（含 `--dry-run` 与模糊词拒绝），升级 `check --strict` 与 `build --dry-run --override KEY=VALUE`。
+  - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告、`cargo test --workspace` 全绿（25/25 通过，2 项 `#[ignore]` Word 测试另行通过），本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 干净打开双栏/颜色/居中覆盖产物并确认无残留 `WINWORD.EXE` 进程。
 
 ## Phase 2：学术核心元素（表格、图片、公式、域与交叉引用、脚注）
 - **目标**：啃下学术论文真正难搞的原生 Word 元素。

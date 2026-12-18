@@ -6,9 +6,9 @@
 
 ---
 
-## 第一步：启动 Phase 1（在消息最开头手动输入 `/plan`）
+## 第一步：启动 Phase 1（已完成：`v0.2.0-phase1` ✅）
 
-> 如希望 Phase 1 在方案确认后一口气严格推进至验收完毕，也可按偏好搭配 `/boost` 或 `/goal`。
+> Phase 1 验收与 `dw-model`（`SCHEMA_VERSION = "1.0"`）公共契约冻结已完成，可直接跳至下方“第二步”启动 Phase 2~4 并行 Swarm 开发。
 
 ```text
 /plan 我们正在仓库 d:\Code\antigravity_agent\work\DocxWright 中继续开发 DocxWright（文匠）。
