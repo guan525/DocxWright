@@ -1,0 +1,18 @@
+[package]
+name = "dw-winword"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Windows file-lock detection, Microsoft Word COM automation, and incremental WinRT PDF-to-PNG visual QA."
+
+[dependencies]
+dw-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
