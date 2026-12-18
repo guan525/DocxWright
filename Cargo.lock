@@ -280,6 +280,7 @@ dependencies = [
  "dw-model",
  "dw-ooxml",
  "dw-source",
+ "dw-template",
  "serde",
  "serde_json",
  "toml",

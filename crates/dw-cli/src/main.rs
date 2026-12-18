@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use dw_model::{
-    BibliographyFormat, Block, BlockKind, Diagnostic, ProjectConfig, ResolvedStyles, RuleLayer,
-    SemanticRole, SemanticTarget, SourceSpan, StyleChangePlan, TargetResolution,
+    BibliographyFormat, BlindConfig, Block, BlockKind, Diagnostic, ProjectConfig, ResolvedStyles,
+    RuleLayer, SemanticRole, SemanticTarget, SourceSpan, StyleChangePlan, TargetResolution,
+    TemplatePackage,
 };
 use dw_ooxml::{
     compile_to_docx_bytes_with_context, extract_bibliography_keys, write_docx_atomic,
@@ -12,6 +13,11 @@ use dw_source::{
     load_project_document, parse_cli_override, plan_style_change, resolve_style_target,
     resolve_styles, save_project_config, validate_and_canonicalize_plan, PAGE_PROPERTIES,
     ROLE_PROPERTIES,
+};
+use dw_template::{
+    check_required_slots, external_citation_diagnostics, extract_shell_docx, inspect_docx_file,
+    load_template_package, sanitize_docx_with_report, save_template_package,
+    synthetic_elsevier_nn_manifest, synthetic_ieee_tpami_manifest, DEFAULT_STRIP_METADATA_FIELDS,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -54,6 +60,11 @@ enum Commands {
         #[command(subcommand)]
         action: StyleCommands,
     },
+    /// Learn, generate, and inspect portable template packages
+    Template {
+        #[command(subcommand)]
+        action: TemplateCommands,
+    },
     /// Strictly validate docxwright.toml, style overrides, and all manuscript files
     Check {
         /// Project root directory
@@ -80,6 +91,9 @@ enum Commands {
         /// Ephemeral override applied only to this build (repeatable, KEY=VALUE)
         #[arg(long = "override")]
         overrides: Vec<String>,
+        /// Build in blind-review mode (hide flagged slots and scrub document metadata)
+        #[arg(long)]
+        blind: bool,
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -135,6 +149,43 @@ enum StyleCommands {
         /// Preview removed keys without modifying docxwright.toml
         #[arg(long)]
         dry_run: bool,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TemplateCommands {
+    /// Inspect an existing .docx template and emit a draft template package
+    Learn {
+        /// Path to the reference .docx template file
+        #[arg(long)]
+        input: PathBuf,
+        /// Slug for the generated template package directory
+        #[arg(long)]
+        slug: String,
+        /// Parent directory where `<slug>/` will be created
+        #[arg(long, default_value = "templates")]
+        output_dir: PathBuf,
+        /// Also extract `shell.docx` inside the template package
+        #[arg(long)]
+        extract_shell: bool,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Materialize a synthetic built-in journal preset (non-copyrighted equivalent rules)
+    Preset {
+        /// Preset name (`ieee-tpami` or `elsevier-nn`)
+        #[arg(long)]
+        name: String,
+        /// Slug for the generated template package directory
+        #[arg(long)]
+        slug: String,
+        /// Parent directory where `<slug>/` will be created
+        #[arg(long, default_value = "templates")]
+        output_dir: PathBuf,
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -252,6 +303,21 @@ fn main() -> ExitCode {
                 format,
             } => cmd_style_unset(&dir, &target, prop.as_deref(), dry_run, format),
         },
+        Commands::Template { action } => match action {
+            TemplateCommands::Learn {
+                input,
+                slug,
+                output_dir,
+                extract_shell,
+                format,
+            } => cmd_template_learn(&input, &slug, &output_dir, extract_shell, format),
+            TemplateCommands::Preset {
+                name,
+                slug,
+                output_dir,
+                format,
+            } => cmd_template_preset(&name, &slug, &output_dir, format),
+        },
         Commands::Check {
             dir,
             strict,
@@ -262,8 +328,9 @@ fn main() -> ExitCode {
             output,
             dry_run,
             overrides,
+            blind,
             format,
-        } => cmd_build(&dir, output.as_deref(), dry_run, &overrides, format),
+        } => cmd_build(&dir, output.as_deref(), dry_run, &overrides, blind, format),
     }
 }
 
@@ -438,6 +505,288 @@ fn check_bibliography_crossrefs(
         }
     }
     Some((raw, format))
+}
+
+#[derive(Debug, Serialize)]
+struct TemplateCommandReport {
+    ok: bool,
+    package_dir: Option<String>,
+    manifest_path: Option<String>,
+    external_citation_count: usize,
+    message: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn load_optional_template(
+    dir: &Path,
+    config: &ProjectConfig,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<TemplatePackage> {
+    let rel = config.project.template.as_deref()?.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let cfg_path = config_display_path(dir);
+    let span = SourceSpan::new(&cfg_path, 1, 1);
+    let path_obj = Path::new(rel);
+    if path_obj.is_absolute()
+        || path_obj
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        diagnostics.push(Diagnostic::error(
+            "E4001",
+            &span,
+            rel,
+            format!("模板包路径存在不安全越界 `{rel}`"),
+            "请在 docxwright.toml 中使用项目目录内的相对路径（如 `templates/ieee-tpami`）。",
+        ));
+        return None;
+    }
+    let base_canon = match fs::canonicalize(dir) {
+        Ok(b) => b,
+        Err(err) => {
+            diagnostics.push(Diagnostic::error(
+                "E4001",
+                &span,
+                rel,
+                format!("无法规范化项目目录: {err}"),
+                "请检查项目目录访问权限。",
+            ));
+            return None;
+        }
+    };
+    let tpl_dir = dir.join(path_obj);
+    let tpl_canon = match fs::canonicalize(&tpl_dir) {
+        Ok(c) => c,
+        Err(err) => {
+            diagnostics.push(Diagnostic::error(
+                "E4001",
+                &span,
+                rel,
+                format!("找不到模板包目录 `{rel}`: {err}"),
+                "请确认模板包存在并包含 `template.toml`。",
+            ));
+            return None;
+        }
+    };
+    if !tpl_canon.starts_with(&base_canon) {
+        diagnostics.push(Diagnostic::error(
+            "E4001",
+            &span,
+            rel,
+            format!("模板包路径经符号链接解析后越出项目目录 `{rel}`"),
+            "请将模板包放在项目目录以内。",
+        ));
+        return None;
+    }
+    match load_template_package(&tpl_canon) {
+        Ok(pkg) => {
+            diagnostics.extend(external_citation_diagnostics(&pkg.external_citation_fields));
+            Some(pkg)
+        }
+        Err(err) => {
+            diagnostics.push(Diagnostic::error(
+                "E4002",
+                &span,
+                rel,
+                format!("加载模板包失败: {err}"),
+                "请检查 `template.toml` 语法与结构。",
+            ));
+            None
+        }
+    }
+}
+
+fn cmd_template_learn(
+    input: &Path,
+    slug: &str,
+    output_dir: &Path,
+    extract_shell: bool,
+    format: OutputFormat,
+) -> ExitCode {
+    if slug.trim().is_empty()
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        let rep = TemplateCommandReport {
+            ok: false,
+            package_dir: None,
+            manifest_path: None,
+            external_citation_count: 0,
+            message: format!("非法的模板 slug `{slug}`（仅允许 ASCII 字母/数字/-/_）"),
+            diagnostics: Vec::new(),
+        };
+        print_template_report(format, &rep);
+        return ExitCode::FAILURE;
+    }
+
+    let inspection = match inspect_docx_file(input) {
+        Ok(r) => r,
+        Err(err) => {
+            let rep = TemplateCommandReport {
+                ok: false,
+                package_dir: None,
+                manifest_path: None,
+                external_citation_count: 0,
+                message: format!("解剖模板 .docx 失败: {err}"),
+                diagnostics: Vec::new(),
+            };
+            print_template_report(format, &rep);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut manifest = inspection.draft_manifest;
+    manifest.meta.slug = slug.to_string();
+    let diagnostics = external_citation_diagnostics(&inspection.detected_external_citations);
+
+    let shell_bytes = if extract_shell {
+        match fs::read(input)
+            .ok()
+            .and_then(|b| extract_shell_docx(&b).ok())
+        {
+            Some(res) => Some(res.bytes),
+            None => {
+                let rep = TemplateCommandReport {
+                    ok: false,
+                    package_dir: None,
+                    manifest_path: None,
+                    external_citation_count: inspection.detected_external_citations.len(),
+                    message: "提取 shell.docx 失败".to_string(),
+                    diagnostics,
+                };
+                print_template_report(format, &rep);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let checklist = format!(
+        "# {} 模板核对清单\n\n- 来源：{}\n- 请人工核对题注位置（图/表）、参考文献格式（如 IEEE / GB/T 7714）及必选结构槽位。\n- 检出第三方文献域数量：{}\n",
+        manifest.meta.name,
+        input.display(),
+        inspection.detected_external_citations.len()
+    );
+
+    let pkg_dir = output_dir.join(slug);
+    match save_template_package(
+        &pkg_dir,
+        &manifest,
+        shell_bytes.as_deref(),
+        Some(&checklist),
+    ) {
+        Ok(manifest_path) => {
+            let rep = TemplateCommandReport {
+                ok: true,
+                package_dir: Some(pkg_dir.display().to_string()),
+                manifest_path: Some(manifest_path.display().to_string()),
+                external_citation_count: inspection.detected_external_citations.len(),
+                message: format!(
+                    "已从 {} 生成草稿模板包: {}（检出 {} 处第三方文献域）",
+                    input.display(),
+                    pkg_dir.display(),
+                    inspection.detected_external_citations.len()
+                ),
+                diagnostics,
+            };
+            print_template_report(format, &rep);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let rep = TemplateCommandReport {
+                ok: false,
+                package_dir: None,
+                manifest_path: None,
+                external_citation_count: inspection.detected_external_citations.len(),
+                message: format!("保存模板包失败: {err}"),
+                diagnostics,
+            };
+            print_template_report(format, &rep);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_template_preset(
+    name: &str,
+    slug: &str,
+    output_dir: &Path,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut manifest = match name.trim().to_ascii_lowercase().as_str() {
+        "ieee-tpami" | "tpami" => synthetic_ieee_tpami_manifest(),
+        "elsevier-nn" | "neural-networks" | "nn" => synthetic_elsevier_nn_manifest(),
+        other => {
+            print_template_report(
+                format,
+                &TemplateCommandReport {
+                    ok: false,
+                    package_dir: None,
+                    manifest_path: None,
+                    external_citation_count: 0,
+                    message: format!("未知的合成预设 `{other}`（支持 ieee-tpami / elsevier-nn）"),
+                    diagnostics: Vec::new(),
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    manifest.meta.slug = slug.to_string();
+    let pkg_dir = output_dir.join(slug);
+    let checklist = format!(
+        "# {}（合成等价预设）\n\n仅含非版权保护的等价排版规则，供开发测试与投稿前规则核对使用。\n",
+        manifest.meta.name
+    );
+    match save_template_package(&pkg_dir, &manifest, None, Some(&checklist)) {
+        Ok(manifest_path) => {
+            print_template_report(
+                format,
+                &TemplateCommandReport {
+                    ok: true,
+                    package_dir: Some(pkg_dir.display().to_string()),
+                    manifest_path: Some(manifest_path.display().to_string()),
+                    external_citation_count: 0,
+                    message: format!("已生成合成模板包: {}", pkg_dir.display()),
+                    diagnostics: Vec::new(),
+                },
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_template_report(
+                format,
+                &TemplateCommandReport {
+                    ok: false,
+                    package_dir: None,
+                    manifest_path: None,
+                    external_citation_count: 0,
+                    message: format!("保存预设模板包失败: {err}"),
+                    diagnostics: Vec::new(),
+                },
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_template_report(format: OutputFormat, report: &TemplateCommandReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            for diag in &report.diagnostics {
+                eprintln!("{diag}");
+            }
+            if report.ok {
+                println!("OK: {}", report.message);
+            } else {
+                eprintln!("FAILED: {}", report.message);
+            }
+        }
+    }
 }
 
 fn cmd_outline(dir: &Path, format: OutputFormat) -> ExitCode {
@@ -954,14 +1303,20 @@ fn cmd_check(dir: &Path, strict_flag: bool, format: OutputFormat) -> ExitCode {
 
     let raw_cfg = read_config_raw(dir);
     let cfg_path = config_display_path(dir);
+    let mut tpl_diags = Vec::new();
+    let tpl_pkg = load_optional_template(dir, &config, &mut tpl_diags);
     let (_, mut diagnostics) = resolve_styles(
         &config,
         &cfg_path,
         raw_cfg.as_deref(),
-        None,
+        tpl_pkg.as_ref().map(|p| &p.manifest),
         &[],
         Some(&doc),
     );
+    diagnostics.extend(tpl_diags);
+    if let Some(ref pkg) = tpl_pkg {
+        diagnostics.extend(check_required_slots(&doc, &pkg.manifest.required_slots));
+    }
     diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
     let _ = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
 
@@ -992,6 +1347,7 @@ fn cmd_build(
     output_override: Option<&Path>,
     dry_run: bool,
     raw_cli_overrides: &[String],
+    blind_flag: bool,
     format: OutputFormat,
 ) -> ExitCode {
     let config = match load_project_config(dir) {
@@ -1064,16 +1420,23 @@ fn cmd_build(
 
     let raw_cfg = read_config_raw(dir);
     let cfg_path = config_display_path(dir);
+    let mut tpl_diags = Vec::new();
+    let tpl_pkg = load_optional_template(dir, &config, &mut tpl_diags);
     let (styles, mut diagnostics) = resolve_styles(
         &config,
         &cfg_path,
         raw_cfg.as_deref(),
-        None,
+        tpl_pkg.as_ref().map(|p| &p.manifest),
         &cli_overrides,
         Some(&doc),
     );
+    diagnostics.extend(tpl_diags);
+    if let Some(ref pkg) = tpl_pkg {
+        diagnostics.extend(check_required_slots(&doc, &pkg.manifest.required_slots));
+    }
     diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
     let bibliography_raw = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
+    let effective_blind = blind_flag || config.project.blind_mode;
 
     let has_errors = diagnostics.iter().any(Diagnostic::is_error);
     let has_warnings = diagnostics.iter().any(Diagnostic::is_warning);
@@ -1135,8 +1498,24 @@ fn cmd_build(
     let ctx = CompileContext {
         project_dir: Some(dir.to_path_buf()),
         bibliography_raw,
+        caption_rules: tpl_pkg
+            .as_ref()
+            .map(|p| p.manifest.captions.clone())
+            .unwrap_or_default(),
+        table_rules: tpl_pkg
+            .as_ref()
+            .map(|p| p.manifest.tables.clone())
+            .unwrap_or_default(),
+        citation_rules: tpl_pkg
+            .as_ref()
+            .map(|p| p.manifest.citations.clone())
+            .unwrap_or_default(),
+        footnote_rules: tpl_pkg
+            .as_ref()
+            .map(|p| p.manifest.footnotes.clone())
+            .unwrap_or_default(),
         embed_anchors: config.build.embed_anchors,
-        blind_mode: config.project.blind_mode,
+        blind_mode: effective_blind,
         ..CompileContext::default()
     };
     let report = match compile_to_docx_bytes_with_context(&doc, &styles, &ctx) {
@@ -1160,7 +1539,44 @@ fn cmd_build(
         }
     };
     diagnostics.extend(report.diagnostics);
-    let bytes = report.bytes;
+    let bytes = if effective_blind {
+        let blind_cfg = tpl_pkg
+            .as_ref()
+            .map(|p| p.manifest.blind.clone())
+            .unwrap_or_else(|| BlindConfig {
+                hidden_slots: vec!["acknowledgments".to_string()],
+                strip_metadata_fields: DEFAULT_STRIP_METADATA_FIELDS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                forbidden_keywords: Vec::new(),
+            });
+        match sanitize_docx_with_report(&report.bytes, &blind_cfg) {
+            Ok(san) => {
+                diagnostics.extend(san.residual_diagnostics);
+                san.bytes
+            }
+            Err(err) => {
+                print_build_report(
+                    format,
+                    &BuildReport {
+                        ok: false,
+                        dry_run: false,
+                        output: None,
+                        fallback_used: false,
+                        blocks: block_count,
+                        page_summary,
+                        applied_cli_overrides: raw_cli_overrides.to_vec(),
+                        message: format!("盲审元数据脱敏失败: {err}"),
+                        diagnostics,
+                    },
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        report.bytes
+    };
 
     match write_docx_atomic(&target, &bytes) {
         Ok(WriteOutcome::Written { path }) => {
