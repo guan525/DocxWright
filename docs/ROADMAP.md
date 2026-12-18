@@ -4,12 +4,13 @@
 
 ---
 
-## Phase 0：仓库骨架与端到端最小通路（Hello `.docx`）
+## Phase 0：仓库骨架与端到端最小通路（Hello `.docx`）— ✅ 已完成（`v0.1.0-phase0`）
 - **目标**：搭好 Rust workspace（`dw-model`、`dw-source`、`dw-ooxml`、`dw-cli`），打通 `init → check → build` 最小闭环。
-- **验收门槛**：
-  - `cargo test` 全绿；
-  - 用 1 份极简增强版 Markdown 编译出可在 Microsoft Word 中**无修复弹窗、干净打开**的 `.docx`（含 1~3 级标题、正文、加粗/斜体、中英文分离字体）；
-  - 原子写入 + ZIP/XML 合法性自检生效。
+- **已完成与验收结果**：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 零警告；
+  - `cargo test --workspace` 全绿（8/8 通过，含词内上下标 `H~2~O` / `x^2^`、非法标签/HTML 严格报错、ZIP 路径穿越拦截、原子写入校验、`w14:paraId` 合法性）；
+  - 真实 CLI `init → check → build` 生成 `.docx`，经本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 干净打开，识别出 8 个段落与原生样式 `标题 1`。
+  - 附带完成：`AGENTS.md`、`.github/workflows/ci.yml`、`docs/ADR-BEST-PRACTICES.md`、`tests/fixtures/README.md` 与版权忽略策略。
 
 ## Phase 1：语义寻址、防改错与规则覆盖引擎
 - **目标**：落实语义角色寻址（`heading.level1..6` / `body` / `abstract` / `caption`）、`docxwright.toml` 临时覆盖、`--dry-run` 影响范围预览与基础 `check`。

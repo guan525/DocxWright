@@ -8,7 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![Status](https://img.shields.io/badge/status-pre--development-blue)](#当前状态)
+[![Status](https://img.shields.io/badge/status-phase%200%20complete-brightgreen)](#当前状态)
 [![Language](https://img.shields.io/badge/engine-Rust-orange)](#技术栈与环境)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20Word-0078D4)](#技术栈与环境)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -21,7 +21,7 @@
 
 ## 当前状态
 
-本项目目前处于 **架构设计与立项准备阶段**（尚未编写 Rust 业务代码）。本仓库已沉淀完整的需求洞察、架构蓝图、研究生全场景评估、增强版 Markdown 语法草案与循序渐进的开发路线图，准备就绪后即可按里程碑推进开发。
+**Phase 0（`v0.1.0-phase0`）已完成并通过真实 Microsoft Word 16 打开验证！** 已打通 `dw-model` / `dw-source` / `dw-ooxml` / `dw-cli` 端到端最小通路（`init → check → build`），支持严格 Fail-Fast 报错、词内上下标、中英文字体分离、`w14:paraId` 隐形锚点与原子写入（含 Windows 文件锁预览副本兜底）。下一步按 [ROADMAP.md](docs/ROADMAP.md) 推进 Phase 1~4。
 
 ---
 

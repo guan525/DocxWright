@@ -8,7 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![Status](https://img.shields.io/badge/status-pre--development-blue)](#current-status)
+[![Status](https://img.shields.io/badge/status-phase%200%20complete-brightgreen)](#current-status)
 [![Language](https://img.shields.io/badge/engine-Rust-orange)](#tech-stack--target-platform)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20Word-0078D4)](#tech-stack--target-platform)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -21,7 +21,7 @@
 
 ## Current Status
 
-DocxWright is currently in the **architecture & pre-development specification phase** (no Rust implementation code yet). Full architectural specs, graduate-student product scenario analysis, source syntax draft, and an incremental development roadmap are available in [`docs/`](docs/) (currently written in Simplified Chinese).
+**Phase 0 (`v0.1.0-phase0`) is complete and verified against Microsoft Word 16!** The `dw-model` / `dw-source` / `dw-ooxml` / `dw-cli` workspace now delivers a working `init → check → build` pipeline with Fail-Fast diagnostics, intraword sub/superscript, separated CJK/Latin fonts, `w14:paraId` anchors, and atomic writes with Windows file-lock preview fallback. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for Phase 1–4.
 
 ---
 
