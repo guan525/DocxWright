@@ -563,7 +563,7 @@ fn write_block(
         writer.write_event(Event::Empty(bm_start))?;
     }
 
-    for run in &block.runs {
+    for run in block.text_runs() {
         write_run(writer, run)?;
     }
 
@@ -670,7 +670,7 @@ fn write_text_element(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dw_model::{deterministic_para_id, RunStyle, SemanticRole, SourceSpan};
+    use dw_model::{deterministic_para_id, InlineNode, RunStyle, SemanticRole, SourceSpan};
 
     fn sample_doc() -> Document {
         Document {
@@ -683,7 +683,7 @@ mod tests {
                     role: SemanticRole::Heading1,
                     kind: BlockKind::Heading { level: 1 },
                     label: Some("sec:intro".to_string()),
-                    runs: vec![TextRun::plain("引言")],
+                    inlines: vec![InlineNode::plain("引言")],
                     span: SourceSpan::new("01.md", 1, 1),
                 },
                 Block {
@@ -692,20 +692,21 @@ mod tests {
                     role: SemanticRole::Body,
                     kind: BlockKind::Paragraph,
                     label: None,
-                    runs: vec![
-                        TextRun::plain("中英文混排 "),
-                        TextRun {
-                            text: "DocxWright".to_string(),
-                            style: RunStyle {
+                    inlines: vec![
+                        InlineNode::plain("中英文混排 "),
+                        InlineNode::text(
+                            "DocxWright",
+                            RunStyle {
                                 bold: true,
                                 ..RunStyle::default()
                             },
-                        },
-                        TextRun::plain(" 测试。"),
+                        ),
+                        InlineNode::plain(" 测试。"),
                     ],
                     span: SourceSpan::new("01.md", 3, 1),
                 },
             ],
+            ..Document::default()
         }
     }
 

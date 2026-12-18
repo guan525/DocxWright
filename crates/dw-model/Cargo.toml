@@ -9,3 +9,7 @@ description = "Core document IR, semantic roles, diagnostics, and project config
 
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+toml.workspace = true

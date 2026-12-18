@@ -1,6 +1,6 @@
 use dw_model::{
-    deterministic_para_id, Block, BlockKind, Diagnostic, Document, ProjectConfig, RunStyle,
-    SemanticRole, SourceSpan, TextRun,
+    deterministic_para_id, Block, BlockKind, Diagnostic, Document, InlineNode, ProjectConfig,
+    RunStyle, SemanticRole, SourceSpan, TextRun, SCHEMA_VERSION,
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::BTreeSet;
@@ -115,9 +115,11 @@ pub fn load_project_document(
     }
 
     Ok(Document {
+        schema_version: SCHEMA_VERSION.to_string(),
         title: config.project.title.clone(),
         language: config.project.language.clone(),
         blocks: all_blocks,
+        footnotes: Vec::new(),
     })
 }
 
@@ -345,7 +347,7 @@ impl ActiveBlock {
             role: self.role,
             kind: self.kind,
             label: self.label,
-            runs: self.runs,
+            inlines: self.runs.into_iter().map(InlineNode::Text).collect(),
             span: self.span,
         }
     }
@@ -501,32 +503,32 @@ mod tests {
         assert_eq!(blocks[0].label.as_deref(), Some("sec:intro"));
         assert_eq!(blocks[0].plain_text(), "引言");
         assert!(blocks[1]
-            .runs
+            .text_runs()
             .iter()
             .any(|r| r.style.bold && r.text == "加粗"));
         assert!(blocks[1]
-            .runs
+            .text_runs()
             .iter()
             .any(|r| r.style.italic && r.text == "斜体"));
         assert!(blocks[1]
-            .runs
+            .text_runs()
             .iter()
             .any(|r| r.style.code && r.text == "cargo test"));
         assert!(
             blocks[1]
-                .runs
+                .text_runs()
                 .iter()
                 .any(|r| r.style.subscript && r.text == "2"),
             "actual runs: {:?}",
-            blocks[1].runs
+            blocks[1].text_runs()
         );
         assert!(
             blocks[1]
-                .runs
+                .text_runs()
                 .iter()
                 .any(|r| r.style.superscript && r.text == "2"),
             "actual runs: {:?}",
-            blocks[1].runs
+            blocks[1].text_runs()
         );
         assert_eq!(blocks[3].plain_text(), "1. 第一点");
         assert_eq!(blocks[4].plain_text(), "2. 第二点");
