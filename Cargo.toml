@@ -27,3 +27,8 @@ clap = { version = "4.5", features = ["derive"] }
 pulldown-cmark = "0.13"
 quick-xml = "0.37"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+# Phase 2 academic deps (strictly disable hayagriva `archive` feature: CC-BY-SA 3.0 CSL)
+hayagriva = { version = "0.10.1", default-features = false, features = ["biblatex", "csl-json"] }
+citationberg = "0.7.0"
+tex2word-math = "2.4.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "tiff"] }

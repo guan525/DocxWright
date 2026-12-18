@@ -12,3 +12,7 @@ dw-model.workspace = true
 quick-xml.workspace = true
 zip.workspace = true
 thiserror.workspace = true
+hayagriva.workspace = true
+citationberg.workspace = true
+tex2word-math.workspace = true
+image.workspace = true
