@@ -1,4 +1,5 @@
 pub mod bibliography;
+pub mod diff;
 pub mod fields;
 pub mod footnotes;
 pub mod image_embed;
@@ -6,6 +7,7 @@ pub mod math;
 pub mod table;
 
 pub use bibliography::{extract_bibliography_keys, BibDatabase, CitationContext};
+pub use diff::{compile_track_changes_diff, TrackChangesOptions, TrackChangesReport};
 pub use fields::sanitize_bookmark_name;
 pub use image_embed::DEFAULT_MIN_DPI;
 pub use math::{MathConverter, Tex2WordMathConverter};
@@ -2294,6 +2296,39 @@ mod tests {
         }
         let err = validate_docx_bytes(&buf.into_inner()).expect_err("must reject entry bomb");
         assert!(matches!(err, OoxmlError::LimitExceeded(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_falls_back_to_preview_when_target_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dw_lock_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("current.docx");
+        let styles = ResolvedStyles::defaults_with_fonts(&FontConfig::default());
+        let bytes = compile_to_docx_bytes(&sample_doc(), &styles, true).unwrap();
+        write_docx_atomic(&target, &bytes).expect("initial write");
+
+        // Hold an exclusive handle (share_mode = 0) to simulate Microsoft Word locking the file.
+        let lock_guard = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .expect("lock target");
+
+        let outcome = write_docx_atomic(&target, &bytes).expect("fallback write must succeed");
+        drop(lock_guard);
+        match outcome {
+            WriteOutcome::WrittenPreviewFallback { written_path, .. } => {
+                assert!(written_path.ends_with("current.preview.docx"));
+                assert!(validate_docx_file(&written_path).is_ok());
+            }
+            other => panic!("expected preview fallback, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
