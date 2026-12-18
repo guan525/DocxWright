@@ -29,12 +29,12 @@
   - `dw-cli` 接入：`check`/`build` 联动缺图/路径穿越（含 symlink 逃逸校验）、文献库双向检查（`E3052`/`W3142`）与 `CompileContext` 编译管线。
   - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告、`cargo test --workspace` **48/48 通过**，本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 串行 3/3 通过且无 `WINWORD` 残留，零二进制入库。
 
-## Phase 3：模板学习与双顶刊试金石（TPAMI + Neural Networks）
+## Phase 3：模板学习与双顶刊试金石（TPAMI + Neural Networks）— ✅ 已完成（`v0.4.0-phase3`）
 - **目标**：实现 `dw-template`（`.docx` 模板解剖 + `shell.docx` 外壳复用 + `template.toml` 记忆包 + 必选结构槽位检查）。
-- **验收门槛**：
-  - 能解析一份真实 `.docx` 模板并输出结构化参数报告与草稿 `template.toml`；
-  - 用**同一份示例论文底稿**，分别切换 **IEEE TPAMI**（双栏紧凑、罗马标题、图下表上、`[1], [5]`、作者简介槽位）与 **Elsevier *Neural Networks***（单栏宽松、连续行号、`Highlights` + `CRediT` 槽位）模板包，均可在 Word 中干净渲染且无结构报错；
-  - 支持 `--blind` 盲审脱敏基础模式（隐藏指定槽位 + 扫描文档元数据残留）。
+- **已完成与验收结果**：
+  - `dw-template` 落地：`.docx` 模板解剖器（带 512 条目 / 32 MiB / 128 MiB / 防穿越 ZIP 安全边界，提取几何/字体/样式/编号/页眉页脚）、`shell.docx` 外壳提取与正文注入、规则合并与规范冲突检测（`TemplateConflict`）、必选槽位检查（`E4010`/`W4110`）、第三方文献域（`ADDIN ZOTERO_ITEM` / `EN.CITE` / `NE.Ref` / `Mendeley`）跨部件识别与 `W4101` 提醒、以及 `--blind` 元数据剥离与嵌套文本框敏感词扫描。
+  - `dw-cli` 接入：新增 `template learn`（可选 `--extract-shell`）与 `template preset`（合成非版权等价 `ieee-tpami` / `elsevier-nn` 预设），`check`/`build` 自动安全加载模板包并支持 `--blind`。
+  - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告、`cargo test --workspace` **59/59 通过**，本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 串行 4/4 通过（含同一份底稿切换 TPAMI 双栏 Letter 与 Neural Networks 单栏 A4 连续行号样稿，`WINWORD` 零残留），零二进制与零受版权模板入库。
 
 ## Phase 4：Windows Word COM 闭环、隐形锚点回流与按需修订 Diff
 - **目标**：真正补齐“人机协同”与“视觉质检”最后两块拼图。
