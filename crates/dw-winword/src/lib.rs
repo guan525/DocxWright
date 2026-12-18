@@ -1,2 +1,23 @@
 //! Windows file-lock probing, Microsoft Word COM field refresh/PDF export,
 //! and ADR-009 incremental WinRT `Windows.Data.Pdf` visual QA (Phase 4).
+
+pub mod com;
+pub mod error;
+pub mod incremental;
+pub mod lock;
+pub mod pdf_render;
+
+pub use com::{
+    refresh_fields_and_export_qa, refresh_fields_and_export_qa_with_backend,
+    refresh_fields_in_place, MicrosoftWordBackend, WordBackend,
+};
+pub use error::WinWordError;
+pub use incremental::{
+    compute_page_diff, expand_and_merge_ranges, is_page_in_ranges, load_page_fingerprints,
+    page_png_path, save_page_fingerprints, sha256_hex,
+};
+pub use lock::{
+    preview_fallback_path, probe_file_lock, resolve_safe_output_path, FileLockStatus,
+    OutputPathResolution,
+};
+pub use pdf_render::{render_pdf_pages, PdfRenderOutcome};
