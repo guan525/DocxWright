@@ -41,4 +41,9 @@
   - GitHub Actions（`windows-latest`）自动运行纯 Rust/OOXML 结构测试、格式检查与 Clippy；依赖本机 Microsoft Word COM 的测试统一标记 `#[ignore = "requires local Microsoft Word"]`，由本机验收时执行 `cargo test -- --ignored`。
 
 ## ADR-008：第三方文献管理域代码互操作（防误伤）
-- **决策**：研究生大量依赖 Zotero / EndNote 在 Word 中直接插文献。未来在 `dw-template` 解剖与 `dw-sync` 回流时，必须主动识别 `ADDIN ZOTERO_ITEM` / `ADDIN EN.CITE` 等第三方域代码，若检测到则发出清晰警告并保留原节点或引导切换为 `.bib` 工作流，严禁静默抹掉用户的文献联动。
+- **决策**：部分研究生原本使用 Zotero / EndNote / NoteExpress 在 Word 中自动插文献引用。这不影响 DocxWright 自身开发（导入其导出的 `.bib` / `.csljson` 纯文本即可正常使用）；但未来在 `dw-template` 解剖与 `dw-sync` 回流时，需主动识别 `ADDIN ZOTERO_ITEM` / `ADDIN EN.CITE` 等第三方自动引用标记，检测到时发出清晰提醒而不是悄悄抹掉。
+
+## ADR-009：增量页面视觉质检与 Word COM 超时/异常兜底（Phase 4 落地）
+- **决策**：
+  1. **增量视觉质检**：修改正文后，避免每次将整篇 80 页毕业论文全部导出 PNG 喂给多模态 AI（耗时高且浪费 Token）。默认比对上一次页码与内容哈希，**仅重渲染发生变化的页区间及其前后相邻页**（如总页数发生变化或用户显式传 `--all-pages` 时才全量导出）。
+  2. **Word COM 韧性保护**：调用本机 Word COM 刷新域或导出 PDF 时，必须禁用交互弹窗（`DisplayAlerts = 0`、`OpenAndRepair = false`）、设置明确超时上限并确保异常路径安全释放 COM/关闭无窗口 `WINWORD` 进程；若触发弹窗卡死、Word 未响应或权限异常，立即返回可读错误指引，不挂死 Agent。
