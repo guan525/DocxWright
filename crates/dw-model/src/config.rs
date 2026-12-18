@@ -612,8 +612,10 @@ pub enum PageNumberFormat {
 pub enum RuleLayer {
     Default,
     Template,
+    #[serde(rename = "override")]
     ProjectOverride,
     NodeOverride,
+    #[serde(rename = "cli")]
     CliOverride,
 }
 

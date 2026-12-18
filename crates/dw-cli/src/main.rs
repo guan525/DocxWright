@@ -1,8 +1,16 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use dw_model::{Diagnostic, ProjectConfig, ResolvedStyles};
+use dw_model::{
+    Block, BlockKind, Diagnostic, ProjectConfig, ResolvedStyles, RuleLayer, SemanticRole,
+    SemanticTarget, StyleChangePlan, TargetResolution,
+};
 use dw_ooxml::{compile_to_docx_bytes, write_docx_atomic, WriteOutcome};
-use dw_source::{load_project_config, load_project_document};
+use dw_source::{
+    check_document_lints, load_project_config, load_project_document, parse_cli_override,
+    plan_style_change, resolve_style_target, resolve_styles, save_project_config,
+    validate_and_canonicalize_plan, PAGE_PROPERTIES, ROLE_PROPERTIES,
+};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,11 +36,28 @@ enum Commands {
         #[arg(long, default_value = "Untitled Paper")]
         title: String,
     },
-    /// Strictly validate docxwright.toml and all manuscript Markdown files
+    /// Display document outline and semantic block anchors
+    Outline {
+        /// Project root directory
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Inspect or override semantic styles safely (with ambiguity guard and --dry-run)
+    Style {
+        #[command(subcommand)]
+        action: StyleCommands,
+    },
+    /// Strictly validate docxwright.toml, style overrides, and all manuscript files
     Check {
         /// Project root directory
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// Treat warnings as errors
+        #[arg(long)]
+        strict: bool,
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -45,6 +70,67 @@ enum Commands {
         /// Optional override output path
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Validate and preview effective build rules without writing any .docx file
+        #[arg(long)]
+        dry_run: bool,
+        /// Ephemeral override applied only to this build (repeatable, KEY=VALUE)
+        #[arg(long = "override")]
+        overrides: Vec<String>,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StyleCommands {
+    /// Set a style override on an unambiguous semantic role, page, or node label/ID
+    Set {
+        /// Target role (e.g. heading.level3, body, caption.figure, page, #sec:intro)
+        #[arg(long)]
+        target: String,
+        /// Property name (e.g. font.east_asia, size, color, alignment, columns)
+        #[arg(long)]
+        prop: String,
+        /// New property value (e.g. SimHei, 12pt, 四号, #1F4E79, 2)
+        #[arg(long)]
+        value: String,
+        /// Project root directory
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Preview change and affected nodes without updating docxwright.toml
+        #[arg(long)]
+        dry_run: bool,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// List resolved styles and provenance layer for each property
+    List {
+        /// Project root directory
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Optional filter (e.g. heading.level2, body, page)
+        #[arg(long)]
+        role: Option<String>,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Remove previously saved override rules for a target
+    Unset {
+        /// Target role or node label/ID
+        #[arg(long)]
+        target: String,
+        /// Optional specific property name to remove (removes all for target if omitted)
+        #[arg(long)]
+        prop: Option<String>,
+        /// Project root directory
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Preview removed keys without modifying docxwright.toml
+        #[arg(long)]
+        dry_run: bool,
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -60,16 +146,79 @@ enum OutputFormat {
 #[derive(Debug, Serialize)]
 struct CheckReport {
     ok: bool,
+    strict: bool,
     blocks: usize,
+    errors: usize,
+    warnings: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
 #[derive(Debug, Serialize)]
 struct BuildReport {
     ok: bool,
+    dry_run: bool,
     output: Option<String>,
     fallback_used: bool,
     blocks: usize,
+    page_summary: String,
+    applied_cli_overrides: Vec<String>,
+    message: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+struct OutlineItem {
+    id: String,
+    para_id: String,
+    role: String,
+    kind: String,
+    label: Option<String>,
+    file: String,
+    line: usize,
+    depth: usize,
+    preview: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OutlineReport {
+    ok: bool,
+    blocks: usize,
+    items: Vec<OutlineItem>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+struct StyleSetReport {
+    ok: bool,
+    dry_run: bool,
+    plan: Option<StyleChangePlan>,
+    resolution: Option<TargetResolution>,
+    message: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+struct StylePropertyEntry {
+    property: String,
+    value: String,
+    source: RuleLayer,
+}
+
+#[derive(Debug, Serialize)]
+struct StyleListReport {
+    ok: bool,
+    page: Vec<StylePropertyEntry>,
+    roles: BTreeMap<String, Vec<StylePropertyEntry>>,
+    node_overrides: BTreeMap<String, Vec<String>>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+struct StyleUnsetReport {
+    ok: bool,
+    dry_run: bool,
+    removed_keys: Vec<String>,
+    resolution: Option<TargetResolution>,
     message: String,
     diagnostics: Vec<Diagnostic>,
 }
@@ -78,12 +227,39 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Init { dir, title } => cmd_init(&dir, &title),
-        Commands::Check { dir, format } => cmd_check(&dir, format),
+        Commands::Outline { dir, format } => cmd_outline(&dir, format),
+        Commands::Style { action } => match action {
+            StyleCommands::Set {
+                target,
+                prop,
+                value,
+                dir,
+                dry_run,
+                format,
+            } => cmd_style_set(&dir, &target, &prop, &value, dry_run, format),
+            StyleCommands::List { dir, role, format } => {
+                cmd_style_list(&dir, role.as_deref(), format)
+            }
+            StyleCommands::Unset {
+                target,
+                prop,
+                dir,
+                dry_run,
+                format,
+            } => cmd_style_unset(&dir, &target, prop.as_deref(), dry_run, format),
+        },
+        Commands::Check {
+            dir,
+            strict,
+            format,
+        } => cmd_check(&dir, strict, format),
         Commands::Build {
             dir,
             output,
+            dry_run,
+            overrides,
             format,
-        } => cmd_build(&dir, output.as_deref(), format),
+        } => cmd_build(&dir, output.as_deref(), dry_run, &overrides, format),
     }
 }
 
@@ -113,67 +289,31 @@ fn init_project(dir: &Path, title: &str) -> std::io::Result<()> {
     let sample_md = dir.join("manuscript").join("01-main.md");
     if !sample_md.exists() {
         let body = format!(
-            "# {title} {{#sec:intro}}\n\n这是一个由 **DocxWright（文匠）** 初始化的示例底稿，支持 *斜体*、`行内代码` 与中英文混排字体分离。\n\n## 研究背景 {{#sec:background}}\n\n在这里继续撰写正文内容，或交给 AI Agent 通过 `docxwright check` 与 `docxwright build` 迭代。\n"
+            "# {title} {{#sec:intro}}\n\n::: abstract {{lang=zh}}\n这是由 DocxWright（文匠）初始化的摘要示例，支持独立语义角色样式控制与无模板整洁排版。\n:::\n\n这是一个包含 *斜体*、**加粗**、`行内代码` 与中英文混排字体分离的示例段落。\n\n## 研究背景 {{#sec:background}}\n\n在这里继续撰写正文内容，或通过 `docxwright outline`、`docxwright style set` 与 `docxwright build` 精准迭代。\n"
         );
         fs::write(sample_md, body)?;
     }
     Ok(())
 }
 
-fn cmd_check(dir: &Path, format: OutputFormat) -> ExitCode {
-    let config = match load_project_config(dir) {
-        Ok(c) => c,
-        Err(diagnostics) => {
-            print_check_report(
-                format,
-                &CheckReport {
-                    ok: false,
-                    blocks: 0,
-                    diagnostics,
-                },
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match load_project_document(dir, &config) {
-        Ok(doc) => {
-            print_check_report(
-                format,
-                &CheckReport {
-                    ok: true,
-                    blocks: doc.blocks.len(),
-                    diagnostics: Vec::new(),
-                },
-            );
-            ExitCode::SUCCESS
-        }
-        Err(diagnostics) => {
-            print_check_report(
-                format,
-                &CheckReport {
-                    ok: false,
-                    blocks: 0,
-                    diagnostics,
-                },
-            );
-            ExitCode::FAILURE
-        }
-    }
+fn read_config_raw(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join("docxwright.toml")).ok()
 }
 
-fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -> ExitCode {
+fn config_display_path(dir: &Path) -> String {
+    dir.join("docxwright.toml").display().to_string()
+}
+
+fn cmd_outline(dir: &Path, format: OutputFormat) -> ExitCode {
     let config = match load_project_config(dir) {
         Ok(c) => c,
         Err(diagnostics) => {
-            print_build_report(
+            print_outline_report(
                 format,
-                &BuildReport {
+                &OutlineReport {
                     ok: false,
-                    output: None,
-                    fallback_used: false,
                     blocks: 0,
-                    message: "配置校验失败".to_string(),
+                    items: Vec::new(),
                     diagnostics,
                 },
             );
@@ -184,13 +324,599 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
     let doc = match load_project_document(dir, &config) {
         Ok(d) => d,
         Err(diagnostics) => {
+            print_outline_report(
+                format,
+                &OutlineReport {
+                    ok: false,
+                    blocks: 0,
+                    items: Vec::new(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut items = Vec::new();
+    collect_outline_items(&doc.blocks, 0, &mut items);
+    print_outline_report(
+        format,
+        &OutlineReport {
+            ok: true,
+            blocks: items.len(),
+            items,
+            diagnostics: Vec::new(),
+        },
+    );
+    ExitCode::SUCCESS
+}
+
+fn collect_outline_items(blocks: &[Block], depth: usize, out: &mut Vec<OutlineItem>) {
+    for block in blocks {
+        let (kind, preview) = match &block.kind {
+            BlockKind::Heading { level } => (
+                format!("heading.{level}"),
+                truncate(&block.plain_text(), 48),
+            ),
+            BlockKind::Slot {
+                slot_kind,
+                lang,
+                blind_hide,
+                ..
+            } => {
+                let mut meta = slot_kind.as_str().to_string();
+                if let Some(l) = lang {
+                    meta.push_str(&format!(" lang={l}"));
+                }
+                if *blind_hide {
+                    meta.push_str(" blind-hide");
+                }
+                ("slot".to_string(), format!("::: {meta}"))
+            }
+            BlockKind::BlockQuote => ("quote".to_string(), truncate(&block.plain_text(), 48)),
+            BlockKind::ListItem { ordered, .. } => (
+                if *ordered {
+                    "list.ordered"
+                } else {
+                    "list.unordered"
+                }
+                .to_string(),
+                truncate(&block.plain_text(), 48),
+            ),
+            BlockKind::Paragraph => ("paragraph".to_string(), truncate(&block.plain_text(), 48)),
+            _ => ("other".to_string(), truncate(&block.plain_text(), 48)),
+        };
+
+        out.push(OutlineItem {
+            id: block.id.clone(),
+            para_id: block.para_id.clone(),
+            role: block.role.key().to_string(),
+            kind,
+            label: block.label.clone(),
+            file: block.span.file.clone(),
+            line: block.span.line,
+            depth,
+            preview,
+        });
+
+        if let BlockKind::Slot { children, .. } = &block.kind {
+            collect_outline_items(children, depth + 1, out);
+        }
+    }
+}
+
+fn cmd_style_set(
+    dir: &Path,
+    target: &str,
+    prop: &str,
+    value: &str,
+    dry_run: bool,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            print_style_set_report(
+                format,
+                &StyleSetReport {
+                    ok: false,
+                    dry_run,
+                    plan: None,
+                    resolution: None,
+                    message: "读取项目配置失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let doc = match load_project_document(dir, &config) {
+        Ok(d) => d,
+        Err(diagnostics) => {
+            print_style_set_report(
+                format,
+                &StyleSetReport {
+                    ok: false,
+                    dry_run,
+                    plan: None,
+                    resolution: None,
+                    message: "底稿解析失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let raw_cfg = read_config_raw(dir);
+    let cfg_path = config_display_path(dir);
+    let (resolved, _) = resolve_styles(
+        &config,
+        &cfg_path,
+        raw_cfg.as_deref(),
+        None,
+        &[],
+        Some(&doc),
+    );
+
+    let mut plan = match plan_style_change(&doc, &resolved, target, prop, value, dry_run) {
+        Ok(p) => p,
+        Err(resolution) => {
+            let msg = match &resolution {
+                TargetResolution::Ambiguous { message, .. } => message.clone(),
+                TargetResolution::NotFound { message, .. } => message.clone(),
+                TargetResolution::Resolved(_) => "未知错误".to_string(),
+            };
+            print_style_set_report(
+                format,
+                &StyleSetReport {
+                    ok: false,
+                    dry_run,
+                    plan: None,
+                    resolution: Some(resolution),
+                    message: msg,
+                    diagnostics: Vec::new(),
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (override_key, canonical_value) = match validate_and_canonicalize_plan(&plan) {
+        Ok(pair) => pair,
+        Err(diagnostics) => {
+            print_style_set_report(
+                format,
+                &StyleSetReport {
+                    ok: false,
+                    dry_run,
+                    plan: None,
+                    resolution: None,
+                    message: "属性名或属性值校验失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    plan.new_value = canonical_value.clone();
+
+    if dry_run {
+        let msg = format!(
+            "[dry-run] 拟更新 `{override_key}`: {} -> {canonical_value}（影响 {} 处节点，未写入 docxwright.toml）",
+            plan.old_value.as_deref().unwrap_or("<none>"),
+            plan.affected_nodes.len()
+        );
+        print_style_set_report(
+            format,
+            &StyleSetReport {
+                ok: true,
+                dry_run: true,
+                plan: Some(plan),
+                resolution: None,
+                message: msg,
+                diagnostics: Vec::new(),
+            },
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    config
+        .overrides
+        .insert(override_key.clone(), canonical_value.clone());
+    if let Err(diag) = save_project_config(dir, &config) {
+        print_style_set_report(
+            format,
+            &StyleSetReport {
+                ok: false,
+                dry_run: false,
+                plan: None,
+                resolution: None,
+                message: "写入 docxwright.toml 失败".to_string(),
+                diagnostics: vec![*diag],
+            },
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let msg = format!(
+        "已更新 `{override_key}`: {} -> {canonical_value}（影响 {} 处节点）",
+        plan.old_value.as_deref().unwrap_or("<none>"),
+        plan.affected_nodes.len()
+    );
+    print_style_set_report(
+        format,
+        &StyleSetReport {
+            ok: true,
+            dry_run: false,
+            plan: Some(plan),
+            resolution: None,
+            message: msg,
+            diagnostics: Vec::new(),
+        },
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_style_list(dir: &Path, role_filter: Option<&str>, format: OutputFormat) -> ExitCode {
+    let config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            print_style_list_report(
+                format,
+                &StyleListReport {
+                    ok: false,
+                    page: Vec::new(),
+                    roles: BTreeMap::new(),
+                    node_overrides: BTreeMap::new(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let doc = load_project_document(dir, &config).ok();
+    let raw_cfg = read_config_raw(dir);
+    let cfg_path = config_display_path(dir);
+    let (resolved, diagnostics) = resolve_styles(
+        &config,
+        &cfg_path,
+        raw_cfg.as_deref(),
+        None,
+        &[],
+        doc.as_ref(),
+    );
+
+    let show_page = role_filter.is_none_or(|f| f.eq_ignore_ascii_case("page"));
+    let page = if show_page {
+        build_page_entries(&resolved)
+    } else {
+        Vec::new()
+    };
+
+    let mut roles_out = BTreeMap::new();
+    for &role in SemanticRole::all_style_roles() {
+        if let Some(f) = role_filter {
+            if f.eq_ignore_ascii_case("page") {
+                continue;
+            }
+            if f.eq_ignore_ascii_case("caption") {
+                if !matches!(
+                    role,
+                    SemanticRole::CaptionFigure | SemanticRole::CaptionTable
+                ) {
+                    continue;
+                }
+            } else if role.key() != f.trim().to_ascii_lowercase() {
+                continue;
+            }
+        }
+        roles_out.insert(role.key().to_string(), build_role_entries(&resolved, role));
+    }
+
+    let mut node_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in &config.overrides {
+        if let Some(rest) = k.strip_prefix("node.") {
+            let entry = format!("{k} = {v}");
+            let node_key = rest.split('.').next().unwrap_or(rest).to_string();
+            node_overrides.entry(node_key).or_default().push(entry);
+        }
+    }
+
+    let has_errors = diagnostics.iter().any(Diagnostic::is_error);
+    print_style_list_report(
+        format,
+        &StyleListReport {
+            ok: !has_errors,
+            page,
+            roles: roles_out,
+            node_overrides,
+            diagnostics,
+        },
+    );
+    if has_errors {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_style_unset(
+    dir: &Path,
+    target: &str,
+    prop: Option<&str>,
+    dry_run: bool,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            print_style_unset_report(
+                format,
+                &StyleUnsetReport {
+                    ok: false,
+                    dry_run,
+                    removed_keys: Vec::new(),
+                    resolution: None,
+                    message: "读取项目配置失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let doc = match load_project_document(dir, &config) {
+        Ok(d) => d,
+        Err(diagnostics) => {
+            print_style_unset_report(
+                format,
+                &StyleUnsetReport {
+                    ok: false,
+                    dry_run,
+                    removed_keys: Vec::new(),
+                    resolution: None,
+                    message: "底稿解析失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let resolution = resolve_style_target(target, &doc);
+    let prefix = match resolution {
+        TargetResolution::Resolved(SemanticTarget::Role(r)) => r.key().to_string(),
+        TargetResolution::Resolved(SemanticTarget::RoleGroup(_)) => "caption".to_string(),
+        TargetResolution::Resolved(SemanticTarget::Page) => "page".to_string(),
+        TargetResolution::Resolved(SemanticTarget::NodeLabel(l)) => format!("node.{l}"),
+        TargetResolution::Resolved(SemanticTarget::NodeId(id)) => format!("node.{id}"),
+        other => {
+            let msg = match &other {
+                TargetResolution::Ambiguous { message, .. } => message.clone(),
+                TargetResolution::NotFound { message, .. } => message.clone(),
+                TargetResolution::Resolved(_) => "未知错误".to_string(),
+            };
+            print_style_unset_report(
+                format,
+                &StyleUnsetReport {
+                    ok: false,
+                    dry_run,
+                    removed_keys: Vec::new(),
+                    resolution: Some(other),
+                    message: msg,
+                    diagnostics: Vec::new(),
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let to_remove: Vec<String> = match prop {
+        Some(p) => {
+            let exact = format!("{prefix}.{p}");
+            if config.overrides.contains_key(&exact) {
+                vec![exact]
+            } else {
+                Vec::new()
+            }
+        }
+        None => {
+            let pfx = format!("{prefix}.");
+            config
+                .overrides
+                .keys()
+                .filter(|k| k.starts_with(&pfx))
+                .cloned()
+                .collect()
+        }
+    };
+
+    if !dry_run && !to_remove.is_empty() {
+        for key in &to_remove {
+            config.overrides.remove(key);
+        }
+        if let Err(diag) = save_project_config(dir, &config) {
+            print_style_unset_report(
+                format,
+                &StyleUnsetReport {
+                    ok: false,
+                    dry_run: false,
+                    removed_keys: Vec::new(),
+                    resolution: None,
+                    message: "写入 docxwright.toml 失败".to_string(),
+                    diagnostics: vec![*diag],
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let msg = if to_remove.is_empty() {
+        format!("未找到 `{prefix}` 对应的覆盖规则")
+    } else if dry_run {
+        format!(
+            "[dry-run] 拟移除 {} 条覆盖规则（未写入 docxwright.toml）",
+            to_remove.len()
+        )
+    } else {
+        format!("已移除 {} 条覆盖规则并恢复默认", to_remove.len())
+    };
+    print_style_unset_report(
+        format,
+        &StyleUnsetReport {
+            ok: true,
+            dry_run,
+            removed_keys: to_remove,
+            resolution: None,
+            message: msg,
+            diagnostics: Vec::new(),
+        },
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_check(dir: &Path, strict_flag: bool, format: OutputFormat) -> ExitCode {
+    let config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            let errors = diagnostics.iter().filter(|d| d.is_error()).count();
+            print_check_report(
+                format,
+                &CheckReport {
+                    ok: false,
+                    strict: strict_flag,
+                    blocks: 0,
+                    errors,
+                    warnings: 0,
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let strict = strict_flag || config.build.strict_check;
+    let doc = match load_project_document(dir, &config) {
+        Ok(d) => d,
+        Err(diagnostics) => {
+            let errors = diagnostics.iter().filter(|d| d.is_error()).count();
+            let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();
+            print_check_report(
+                format,
+                &CheckReport {
+                    ok: false,
+                    strict,
+                    blocks: 0,
+                    errors,
+                    warnings,
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let raw_cfg = read_config_raw(dir);
+    let cfg_path = config_display_path(dir);
+    let (_, mut diagnostics) = resolve_styles(
+        &config,
+        &cfg_path,
+        raw_cfg.as_deref(),
+        None,
+        &[],
+        Some(&doc),
+    );
+    diagnostics.extend(check_document_lints(&doc));
+
+    let errors = diagnostics.iter().filter(|d| d.is_error()).count();
+    let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();
+    let ok = errors == 0 && (!strict || warnings == 0);
+
+    print_check_report(
+        format,
+        &CheckReport {
+            ok,
+            strict,
+            blocks: doc.iter_all_blocks().len(),
+            errors,
+            warnings,
+            diagnostics,
+        },
+    );
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_build(
+    dir: &Path,
+    output_override: Option<&Path>,
+    dry_run: bool,
+    raw_cli_overrides: &[String],
+    format: OutputFormat,
+) -> ExitCode {
+    let config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
             print_build_report(
                 format,
                 &BuildReport {
                     ok: false,
+                    dry_run,
                     output: None,
                     fallback_used: false,
                     blocks: 0,
+                    page_summary: String::new(),
+                    applied_cli_overrides: Vec::new(),
+                    message: "配置校验失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut cli_overrides = Vec::new();
+    let mut cli_diags = Vec::new();
+    for raw in raw_cli_overrides {
+        match parse_cli_override(raw) {
+            Ok(pair) => cli_overrides.push(pair),
+            Err(d) => cli_diags.push(*d),
+        }
+    }
+    if !cli_diags.is_empty() {
+        print_build_report(
+            format,
+            &BuildReport {
+                ok: false,
+                dry_run,
+                output: None,
+                fallback_used: false,
+                blocks: 0,
+                page_summary: String::new(),
+                applied_cli_overrides: raw_cli_overrides.to_vec(),
+                message: "临时覆盖参数校验失败".to_string(),
+                diagnostics: cli_diags,
+            },
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let doc = match load_project_document(dir, &config) {
+        Ok(d) => d,
+        Err(diagnostics) => {
+            print_build_report(
+                format,
+                &BuildReport {
+                    ok: false,
+                    dry_run,
+                    output: None,
+                    fallback_used: false,
+                    blocks: 0,
+                    page_summary: String::new(),
+                    applied_cli_overrides: raw_cli_overrides.to_vec(),
                     message: "底稿校验失败".to_string(),
                     diagnostics,
                 },
@@ -199,7 +925,75 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
         }
     };
 
-    let styles = ResolvedStyles::defaults_with_fonts(&config.fonts);
+    let raw_cfg = read_config_raw(dir);
+    let cfg_path = config_display_path(dir);
+    let (styles, mut diagnostics) = resolve_styles(
+        &config,
+        &cfg_path,
+        raw_cfg.as_deref(),
+        None,
+        &cli_overrides,
+        Some(&doc),
+    );
+    diagnostics.extend(check_document_lints(&doc));
+
+    let has_errors = diagnostics.iter().any(Diagnostic::is_error);
+    let has_warnings = diagnostics.iter().any(Diagnostic::is_warning);
+    let page_summary = format!(
+        "paper={}, columns={}, line_numbers={}, margins(T/B/L/R)={}/{}/{}/{}",
+        styles.page.paper_size,
+        styles.page.columns,
+        styles.page.line_numbers,
+        styles.page.margins.top,
+        styles.page.margins.bottom,
+        styles.page.margins.left,
+        styles.page.margins.right
+    );
+    let block_count = doc.iter_all_blocks().len();
+
+    if has_errors || (config.build.strict_check && has_warnings) {
+        print_build_report(
+            format,
+            &BuildReport {
+                ok: false,
+                dry_run,
+                output: None,
+                fallback_used: false,
+                blocks: block_count,
+                page_summary,
+                applied_cli_overrides: raw_cli_overrides.to_vec(),
+                message: "规则覆盖或静态体检未通过".to_string(),
+                diagnostics,
+            },
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let target = output_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join(&config.build.output));
+
+    if dry_run {
+        print_build_report(
+            format,
+            &BuildReport {
+                ok: true,
+                dry_run: true,
+                output: Some(target.display().to_string()),
+                fallback_used: false,
+                blocks: block_count,
+                page_summary: page_summary.clone(),
+                applied_cli_overrides: raw_cli_overrides.to_vec(),
+                message: format!(
+                    "[dry-run] 校验通过，拟编译输出至 {}（{page_summary}，未写入文件）",
+                    target.display()
+                ),
+                diagnostics,
+            },
+        );
+        return ExitCode::SUCCESS;
+    }
+
     let bytes = match compile_to_docx_bytes(&doc, &styles, config.build.embed_anchors) {
         Ok(b) => b,
         Err(err) => {
@@ -207,20 +1001,19 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
                 format,
                 &BuildReport {
                     ok: false,
+                    dry_run: false,
                     output: None,
                     fallback_used: false,
-                    blocks: doc.blocks.len(),
+                    blocks: block_count,
+                    page_summary,
+                    applied_cli_overrides: raw_cli_overrides.to_vec(),
                     message: format!("OOXML 编译失败: {err}"),
-                    diagnostics: Vec::new(),
+                    diagnostics,
                 },
             );
             return ExitCode::FAILURE;
         }
     };
-
-    let target = output_override
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.join(&config.build.output));
 
     match write_docx_atomic(&target, &bytes) {
         Ok(WriteOutcome::Written { path }) => {
@@ -228,11 +1021,14 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
                 format,
                 &BuildReport {
                     ok: true,
+                    dry_run: false,
                     output: Some(path.display().to_string()),
                     fallback_used: false,
-                    blocks: doc.blocks.len(),
+                    blocks: block_count,
+                    page_summary,
+                    applied_cli_overrides: raw_cli_overrides.to_vec(),
                     message: format!("编译并校验成功: {}", path.display()),
-                    diagnostics: Vec::new(),
+                    diagnostics,
                 },
             );
             ExitCode::SUCCESS
@@ -246,15 +1042,18 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
                 format,
                 &BuildReport {
                     ok: true,
+                    dry_run: false,
                     output: Some(written_path.display().to_string()),
                     fallback_used: true,
-                    blocks: doc.blocks.len(),
+                    blocks: block_count,
+                    page_summary,
+                    applied_cli_overrides: raw_cli_overrides.to_vec(),
                     message: format!(
                         "目标文件 {} 被占用（{reason}），已写入预览副本: {}",
                         target.display(),
                         written_path.display()
                     ),
-                    diagnostics: Vec::new(),
+                    diagnostics,
                 },
             );
             ExitCode::SUCCESS
@@ -264,11 +1063,14 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
                 format,
                 &BuildReport {
                     ok: false,
+                    dry_run: false,
                     output: None,
                     fallback_used: false,
-                    blocks: doc.blocks.len(),
+                    blocks: block_count,
+                    page_summary,
+                    applied_cli_overrides: raw_cli_overrides.to_vec(),
                     message: format!("写入或校验 .docx 失败: {err}"),
-                    diagnostics: Vec::new(),
+                    diagnostics,
                 },
             );
             ExitCode::FAILURE
@@ -276,21 +1078,80 @@ fn cmd_build(dir: &Path, output_override: Option<&Path>, format: OutputFormat) -
     }
 }
 
+fn build_page_entries(resolved: &ResolvedStyles) -> Vec<StylePropertyEntry> {
+    PAGE_PROPERTIES
+        .iter()
+        .filter_map(|&prop| {
+            let value = resolved.page.get_property_display(prop)?;
+            let source = resolved
+                .sources
+                .get(&format!("page.{prop}"))
+                .copied()
+                .unwrap_or(RuleLayer::Default);
+            Some(StylePropertyEntry {
+                property: prop.to_string(),
+                value,
+                source,
+            })
+        })
+        .collect()
+}
+
+fn build_role_entries(resolved: &ResolvedStyles, role: SemanticRole) -> Vec<StylePropertyEntry> {
+    let style = resolved.role(role);
+    ROLE_PROPERTIES
+        .iter()
+        .filter_map(|&prop| {
+            let value = style.get_property_display(prop)?;
+            let source = resolved
+                .sources
+                .get(&format!("{}.{prop}", role.key()))
+                .copied()
+                .unwrap_or(RuleLayer::Default);
+            Some(StylePropertyEntry {
+                property: prop.to_string(),
+                value,
+                source,
+            })
+        })
+        .collect()
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn print_json<T: Serialize>(value: &T) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("serialize JSON report")
+    );
+}
+
 fn print_check_report(format: OutputFormat, report: &CheckReport) {
     match format {
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(report).expect("serialize CheckReport")
-            );
-        }
+        OutputFormat::Json => print_json(report),
         OutputFormat::Text => {
+            for diag in &report.diagnostics {
+                eprintln!("{diag}");
+            }
             if report.ok {
-                println!("OK: 校验通过（共 {} 个语义块）", report.blocks);
+                println!(
+                    "OK: 校验通过（共 {} 个语义块，{} 个警告）",
+                    report.blocks, report.warnings
+                );
             } else {
-                for diag in &report.diagnostics {
-                    eprintln!("{diag}");
-                }
+                eprintln!(
+                    "FAILED: 校验未通过（{} 个错误，{} 个警告，strict={}）",
+                    report.errors, report.warnings, report.strict
+                );
             }
         }
     }
@@ -298,20 +1159,165 @@ fn print_check_report(format: OutputFormat, report: &CheckReport) {
 
 fn print_build_report(format: OutputFormat, report: &BuildReport) {
     match format {
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(report).expect("serialize BuildReport")
-            );
-        }
+        OutputFormat::Json => print_json(report),
         OutputFormat::Text => {
+            for diag in &report.diagnostics {
+                eprintln!("{diag}");
+            }
             if report.ok {
                 println!("OK: {}", report.message);
             } else {
                 eprintln!("FAILED: {}", report.message);
+            }
+        }
+    }
+}
+
+fn print_outline_report(format: OutputFormat, report: &OutlineReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            if !report.ok {
                 for diag in &report.diagnostics {
                     eprintln!("{diag}");
                 }
+                return;
+            }
+            for item in &report.items {
+                let indent = "  ".repeat(item.depth);
+                let lbl = item
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" {{#{l}}}"))
+                    .unwrap_or_default();
+                println!(
+                    "{indent}[{}] {} ({}:{}){lbl}  {}",
+                    item.role, item.id, item.file, item.line, item.preview
+                );
+            }
+        }
+    }
+}
+
+fn print_resolution_error_text(resolution: &TargetResolution) {
+    match resolution {
+        TargetResolution::Ambiguous {
+            candidates,
+            message,
+            suggestion,
+            ..
+        } => {
+            eprintln!("error[E2002]: {message}");
+            eprintln!("候选语义目标：");
+            for c in candidates {
+                let samples = if c.samples.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — 示例: {}", c.samples.join(" / "))
+                };
+                eprintln!(
+                    "  - {}（命中 {} 处）{samples}",
+                    c.display_name, c.match_count
+                );
+            }
+            eprintln!("  fix: {suggestion}");
+        }
+        TargetResolution::NotFound {
+            suggestions,
+            message,
+            ..
+        } => {
+            eprintln!("error[E2001]: {message}");
+            if !suggestions.is_empty() {
+                eprintln!("  fix: 您是否指 {}", suggestions.join("、"));
+            }
+        }
+        TargetResolution::Resolved(_) => {}
+    }
+}
+
+fn print_style_set_report(format: OutputFormat, report: &StyleSetReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            if !report.ok {
+                if let Some(ref res) = report.resolution {
+                    print_resolution_error_text(res);
+                } else {
+                    eprintln!("FAILED: {}", report.message);
+                }
+                for diag in &report.diagnostics {
+                    eprintln!("{diag}");
+                }
+                return;
+            }
+            println!("OK: {}", report.message);
+            if let Some(ref plan) = report.plan {
+                for node in &plan.affected_nodes {
+                    let lbl = node
+                        .label
+                        .as_deref()
+                        .map(|l| format!(" #{l}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  - {} ({}:{}){lbl}: {}",
+                        node.id, node.file, node.line, node.preview
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn print_style_list_report(format: OutputFormat, report: &StyleListReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            for diag in &report.diagnostics {
+                eprintln!("{diag}");
+            }
+            if !report.page.is_empty() {
+                println!("[page]");
+                for e in &report.page {
+                    println!("  {} = {}  [{}]", e.property, e.value, e.source);
+                }
+            }
+            for (role, entries) in &report.roles {
+                println!("[{role}]");
+                for e in entries {
+                    println!("  {} = {}  [{}]", e.property, e.value, e.source);
+                }
+            }
+            if !report.node_overrides.is_empty() {
+                println!("[node overrides]");
+                for (node, items) in &report.node_overrides {
+                    for item in items {
+                        println!("  {node}: {item}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn print_style_unset_report(format: OutputFormat, report: &StyleUnsetReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            if !report.ok {
+                if let Some(ref res) = report.resolution {
+                    print_resolution_error_text(res);
+                } else {
+                    eprintln!("FAILED: {}", report.message);
+                }
+                for diag in &report.diagnostics {
+                    eprintln!("{diag}");
+                }
+                return;
+            }
+            println!("OK: {}", report.message);
+            for key in &report.removed_keys {
+                println!("  - {key}");
             }
         }
     }
