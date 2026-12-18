@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# DocxWright generated outputs & local caches
+/output/
+/.docxwright/cache/
+
+# Microsoft Word temporary lock files
+~$*.docx
+~$*.doc
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local secrets & environment variables
+.env
+.env.*
+*.key
+*.pem
