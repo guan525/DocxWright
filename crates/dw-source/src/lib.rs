@@ -1,7 +1,12 @@
 pub mod lint;
 pub mod slots;
+pub mod style;
 
 pub use lint::check_document_lints;
+pub use style::{
+    parse_cli_override, plan_style_change, resolve_style_target, resolve_styles,
+    save_project_config, validate_and_canonicalize_plan, PAGE_PROPERTIES, ROLE_PROPERTIES,
+};
 
 use dw_model::{
     deterministic_para_id, ensure_unique_para_ids, Block, BlockKind, Diagnostic, Document,
