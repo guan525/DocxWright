@@ -680,6 +680,11 @@ fn validate_content_types_and_rels(
         }
     }
 
+    let doc_bytes = xml_contents
+        .get("word/document.xml")
+        .ok_or_else(|| OoxmlError::MissingPart("word/document.xml".to_string()))?;
+    let doc_footnote_refs = parse_footnote_refs(doc_bytes)?;
+
     if seen_parts.contains("word/footnotes.xml") {
         if !footnotes_rel_registered {
             return Err(OoxmlError::InvalidRelationship(
@@ -700,14 +705,15 @@ fn validate_content_types_and_rels(
                     .to_string(),
             ));
         }
-        let doc_bytes = xml_contents.get("word/document.xml").unwrap();
-        for ref_id in parse_footnote_refs(doc_bytes)? {
+        for ref_id in doc_footnote_refs {
             if !fn_ids.contains(&ref_id) {
                 return Err(OoxmlError::Footnote(format!(
                     "document.xml references missing footnote id `{ref_id}`"
                 )));
             }
         }
+    } else if !doc_footnote_refs.is_empty() {
+        return Err(OoxmlError::MissingPart("word/footnotes.xml".to_string()));
     }
 
     Ok(())
@@ -1395,6 +1401,7 @@ fn build_document_xml(
     writer.write_event(Event::Start(BytesStart::new("w:body")))?;
 
     let mut next_bookmark_id: usize = 1;
+    let mut prev_ends_with_table = false;
     let mut active_section = ActiveSection {
         page: styles.page.clone(),
         break_kind: None,
@@ -1417,6 +1424,7 @@ fn build_document_xml(
             rel_allocator,
             &mut active_section,
             &mut next_bookmark_id,
+            &mut prev_ends_with_table,
             diagnostics,
         )?;
     }
@@ -1517,6 +1525,7 @@ fn write_block(
     rel_allocator: &mut RelAllocator,
     active_section: &mut ActiveSection,
     next_bookmark_id: &mut usize,
+    prev_ends_with_table: &mut bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), OoxmlError> {
     let embed_anchors = ctx.embed_anchors;
@@ -1546,6 +1555,7 @@ fn write_block(
                     rel_allocator,
                     active_section,
                     next_bookmark_id,
+                    prev_ends_with_table,
                     diagnostics,
                 )?;
             }
@@ -1565,9 +1575,20 @@ fn write_block(
             active_section.break_kind = Some(spec.kind);
             active_section.pg_num_fmt = spec.page_number_format;
             active_section.pg_num_start = spec.page_number_start;
+            *prev_ends_with_table = false;
             Ok(())
         }
         BlockKind::Table(table) => {
+            let cap_pos = table
+                .caption_position
+                .unwrap_or(ctx.caption_rules.table_position);
+            let starts_with_tbl =
+                table.caption.is_none() || cap_pos == dw_model::CaptionPosition::Below;
+            let ends_with_tbl = table.note.is_none()
+                && (table.caption.is_none() || cap_pos == dw_model::CaptionPosition::Above);
+            if *prev_ends_with_table && starts_with_tbl {
+                write_table_separator_para(writer)?;
+            }
             let seq_num = doc_index.table_by_id.get(&block.id).copied().unwrap_or(1);
             write_table_block(
                 writer,
@@ -1596,7 +1617,9 @@ fn write_block(
                         &ctx.caption_rules,
                     )
                 },
-            )
+            )?;
+            *prev_ends_with_table = ends_with_tbl;
+            Ok(())
         }
         BlockKind::Figure(figure) => {
             let seq_num = doc_index.figure_by_id.get(&block.id).copied().unwrap_or(1);
@@ -1630,9 +1653,14 @@ fn write_block(
                         &ctx.caption_rules,
                     )
                 },
-            )
+            )?;
+            *prev_ends_with_table = false;
+            Ok(())
         }
         BlockKind::DisplayMath(math) => {
+            if *prev_ends_with_table && math.numbered {
+                write_table_separator_para(writer)?;
+            }
             let seq_num = doc_index
                 .equation_by_id
                 .get(&block.id)
@@ -1650,9 +1678,12 @@ fn write_block(
                 math_converter,
                 next_bookmark_id,
                 diagnostics,
-            )
+            )?;
+            *prev_ends_with_table = math.numbered;
+            Ok(())
         }
         BlockKind::TocPlaceholder { title, max_level } => {
+            *prev_ends_with_table = false;
             if let Some(ref t) = title {
                 write_simple_heading_like_para(writer, t, SemanticRole::Body, true)?;
             }
@@ -1676,6 +1707,7 @@ fn write_block(
             Ok(())
         }
         BlockKind::BibliographyPlaceholder { title } => {
+            *prev_ends_with_table = false;
             let heading = title.as_deref().unwrap_or_else(|| {
                 if doc.language.to_ascii_lowercase().starts_with("zh") {
                     "参考文献"
@@ -1711,6 +1743,7 @@ fn write_block(
         | BlockKind::Paragraph
         | BlockKind::ListItem { .. }
         | BlockKind::BlockQuote => {
+            *prev_ends_with_table = false;
             let node_patch = styles.node_patch(block.label.as_deref(), &block.id);
 
             let mut p = BytesStart::new("w:p");
@@ -2069,6 +2102,22 @@ fn write_run(
     Ok(())
 }
 
+/// Inserts a tiny empty paragraph between adjacent `<w:tbl>` elements so Microsoft Word
+/// never silently merges two consecutive tables (e.g. a data table followed by a numbered equation).
+fn write_table_separator_para(writer: &mut Writer<Cursor<Vec<u8>>>) -> Result<(), OoxmlError> {
+    writer.write_event(Event::Start(BytesStart::new("w:p")))?;
+    writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+    let mut sp = BytesStart::new("w:spacing");
+    sp.push_attribute(("w:before", "0"));
+    sp.push_attribute(("w:after", "0"));
+    sp.push_attribute(("w:line", "40"));
+    sp.push_attribute(("w:lineRule", "exact"));
+    writer.write_event(Event::Empty(sp))?;
+    writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+    writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+    Ok(())
+}
+
 fn write_empty_val(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     tag: &str,
@@ -2229,6 +2278,22 @@ mod tests {
         }
         let err = validate_docx_bytes(&buf.into_inner()).expect_err("must reject traversal");
         assert!(matches!(err, OoxmlError::UnsafeEntryPath(_)));
+    }
+
+    #[test]
+    fn rejects_zip_entry_count_bomb() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            for i in 0..=MAX_ZIP_ENTRIES {
+                zip.start_file(format!("part_{i}.xml"), opts).unwrap();
+                zip.write_all(b"<x/>").unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let err = validate_docx_bytes(&buf.into_inner()).expect_err("must reject entry bomb");
+        assert!(matches!(err, OoxmlError::LimitExceeded(_)));
     }
 
     #[test]

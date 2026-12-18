@@ -311,7 +311,7 @@ fn config_display_path(dir: &Path) -> String {
 fn load_bibliography_raw(
     dir: &Path,
     config: &ProjectConfig,
-) -> Result<Option<(String, BibliographyFormat, String)>, Diagnostic> {
+) -> Result<Option<(String, BibliographyFormat, String)>, Box<Diagnostic>> {
     let Some(ref rel) = config.project.bibliography else {
         return Ok(None);
     };
@@ -327,23 +327,50 @@ fn load_bibliography_raw(
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(Diagnostic::error(
+        return Err(Box::new(Diagnostic::error(
             "E0007",
             &span,
             rel_trimmed,
             format!("文献库路径存在不安全越界 `{rel_trimmed}`"),
             "请在 docxwright.toml 中使用项目目录内的相对路径（如 `references.bib`）。",
-        ));
+        )));
     }
     let full = dir.join(path_obj);
-    let raw = fs::read_to_string(&full).map_err(|err| {
-        Diagnostic::error(
+    let base_canon = fs::canonicalize(dir).map_err(|err| {
+        Box::new(Diagnostic::error(
+            "E0007",
+            &span,
+            rel_trimmed,
+            format!("无法规范化项目目录路径: {err}"),
+            "请检查项目目录访问权限。",
+        ))
+    })?;
+    let full_canon = fs::canonicalize(&full).map_err(|err| {
+        Box::new(Diagnostic::error(
             "E0007",
             &span,
             rel_trimmed,
             format!("无法读取文献库文件 `{rel_trimmed}`: {err}"),
             "请确认路径存在且为 UTF-8 编码，或暂移除 `project.bibliography`。",
-        )
+        ))
+    })?;
+    if !full_canon.starts_with(&base_canon) {
+        return Err(Box::new(Diagnostic::error(
+            "E0007",
+            &span,
+            rel_trimmed,
+            format!("文献库路径经符号链接解析后越出项目目录 `{rel_trimmed}`"),
+            "请将文献库文件保存在项目根目录以内。",
+        )));
+    }
+    let raw = fs::read_to_string(&full_canon).map_err(|err| {
+        Box::new(Diagnostic::error(
+            "E0007",
+            &span,
+            rel_trimmed,
+            format!("无法读取文献库文件 `{rel_trimmed}`: {err}"),
+            "请确认路径存在且为 UTF-8 编码，或暂移除 `project.bibliography`。",
+        ))
     })?;
     let format = match full
         .extension()
@@ -369,7 +396,7 @@ fn check_bibliography_crossrefs(
         Ok(Some(v)) => v,
         Ok(None) => return None,
         Err(diag) => {
-            diagnostics.push(diag);
+            diagnostics.push(*diag);
             return None;
         }
     };
