@@ -1,8 +1,14 @@
+pub mod lint;
+pub mod slots;
+
+pub use lint::check_document_lints;
+
 use dw_model::{
-    deterministic_para_id, Block, BlockKind, Diagnostic, Document, InlineNode, ProjectConfig,
-    RunStyle, SemanticRole, SourceSpan, TextRun, SCHEMA_VERSION,
+    deterministic_para_id, ensure_unique_para_ids, Block, BlockKind, Diagnostic, Document,
+    InlineNode, ProjectConfig, RunStyle, SemanticRole, SourceSpan, TextRun, SCHEMA_VERSION,
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use slots::{segment_semantic_slots, SourceSegment};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,6 +73,7 @@ pub fn load_project_document(
     let mut all_blocks = Vec::new();
     let mut all_diagnostics = Vec::new();
     let mut seen_labels = BTreeSet::new();
+    let mut next_index = 0usize;
 
     for path in files {
         let rel = path
@@ -88,9 +95,10 @@ pub fn load_project_document(
             }
         };
 
-        match parse_markdown(&rel, &content, all_blocks.len()) {
+        match parse_markdown(&rel, &content, next_index) {
             Ok(blocks) => {
                 for block in blocks {
+                    let mut dup_found = false;
                     if let Some(ref label) = block.label {
                         if !seen_labels.insert(label.clone()) {
                             all_diagnostics.push(Diagnostic::error(
@@ -100,10 +108,32 @@ pub fn load_project_document(
                                 format!("重复的标签 `#{label}`"),
                                 "请确保全文每个 `{#...}` 标签唯一。",
                             ));
-                            continue;
+                            dup_found = true;
                         }
                     }
-                    all_blocks.push(block);
+                    if let BlockKind::Slot { ref children, .. } = block.kind {
+                        for child in children {
+                            if let Some(ref label) = child.label {
+                                if !seen_labels.insert(label.clone()) {
+                                    all_diagnostics.push(Diagnostic::error(
+                                        "E1003",
+                                        &child.span,
+                                        child.plain_text(),
+                                        format!("重复的标签 `#{label}`"),
+                                        "请确保全文每个 `{#...}` 标签唯一。",
+                                    ));
+                                    dup_found = true;
+                                }
+                            }
+                        }
+                    }
+                    if !dup_found {
+                        next_index += 1;
+                        if let BlockKind::Slot { ref children, .. } = block.kind {
+                            next_index += children.len();
+                        }
+                        all_blocks.push(block);
+                    }
                 }
             }
             Err(diags) => all_diagnostics.extend(diags),
@@ -113,6 +143,8 @@ pub fn load_project_document(
     if !all_diagnostics.is_empty() {
         return Err(all_diagnostics);
     }
+
+    ensure_unique_para_ids(&mut all_blocks);
 
     Ok(Document {
         schema_version: SCHEMA_VERSION.to_string(),
@@ -141,12 +173,100 @@ fn collect_markdown_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 /// Parses a single enhanced Markdown document into strongly typed semantic blocks.
-/// Phase 0 supports headings (1..=6 with optional `{#label}`), paragraphs, simple lists,
-/// and inline bold/italic/code/superscript/subscript. Unsupported constructs fail fast.
+/// Phase 1 supports headings (1..=6 with optional `{#label}`), paragraphs, block quotes,
+/// simple lists, semantic slots (`::: abstract`, `::: highlights`, `::: credit`,
+/// `::: acknowledgments`, `::: biographies`), and inline bold/italic/code/superscript/subscript.
+/// Unsupported constructs fail fast with exact file/line/column diagnostics.
 pub fn parse_markdown(
     file: &str,
     input: &str,
     start_index: usize,
+) -> Result<Vec<Block>, Vec<Diagnostic>> {
+    let segments = segment_semantic_slots(file, input)?;
+    let mut blocks = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut block_index = start_index;
+
+    for segment in segments {
+        match segment {
+            SourceSegment::Markdown {
+                start_line,
+                content,
+            } => match parse_markdown_segment(file, &content, start_line, block_index, None) {
+                Ok(parsed) => {
+                    block_index += parsed.len();
+                    blocks.extend(parsed);
+                }
+                Err(diags) => diagnostics.extend(diags),
+            },
+            SourceSegment::Slot {
+                start_line,
+                content_start_line,
+                kind,
+                lang,
+                blind_hide,
+                content,
+            } => {
+                let slot_role = kind.default_role();
+                let slot_id = format!("slot-{}-{:04}", kind.as_str(), block_index + 1);
+                let slot_para_id = deterministic_para_id(&slot_id, block_index);
+                block_index += 1;
+
+                let children = match parse_markdown_segment(
+                    file,
+                    &content,
+                    content_start_line,
+                    block_index,
+                    Some(slot_role),
+                ) {
+                    Ok(mut child_blocks) => {
+                        for child in &mut child_blocks {
+                            // Keep headings distinguishable if placed inside a slot, otherwise adopt slot role.
+                            if !matches!(child.kind, BlockKind::Heading { .. }) {
+                                child.role = slot_role;
+                            }
+                        }
+                        block_index += child_blocks.len();
+                        child_blocks
+                    }
+                    Err(diags) => {
+                        diagnostics.extend(diags);
+                        Vec::new()
+                    }
+                };
+
+                blocks.push(Block {
+                    id: slot_id,
+                    para_id: slot_para_id,
+                    role: slot_role,
+                    kind: BlockKind::Slot {
+                        slot_kind: kind,
+                        lang,
+                        blind_hide,
+                        children,
+                    },
+                    label: None,
+                    inlines: Vec::new(),
+                    span: SourceSpan::new(file, start_line, 1),
+                });
+            }
+        }
+    }
+
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
+    ensure_unique_para_ids(&mut blocks);
+    Ok(blocks)
+}
+
+fn parse_markdown_segment(
+    file: &str,
+    input: &str,
+    line_offset: usize,
+    start_index: usize,
+    default_body_role: Option<SemanticRole>,
 ) -> Result<Vec<Block>, Vec<Diagnostic>> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_SUPERSCRIPT);
@@ -159,10 +279,14 @@ pub fn parse_markdown(
     let mut active_block: Option<ActiveBlock> = None;
     let mut style_stack = RunStyle::default();
     let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut blockquote_depth: usize = 0;
     let mut block_index = start_index;
 
+    let body_role = default_body_role.unwrap_or(SemanticRole::Body);
+
     for (event, range) in parser {
-        let (line, col) = byte_offset_to_line_col(input, range.start);
+        let (rel_line, col) = byte_offset_to_line_col(input, range.start);
+        let line = line_offset.saturating_sub(1) + rel_line;
         let span = SourceSpan::new(file, line, col);
 
         match event {
@@ -183,14 +307,21 @@ pub fn parse_markdown(
                     block_index += 1;
                 }
             }
+            Event::Start(Tag::BlockQuote(_)) => {
+                blockquote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                blockquote_depth = blockquote_depth.saturating_sub(1);
+            }
             Event::Start(Tag::Paragraph) => {
                 // Inside a list item, paragraphs continue the active list item block.
                 if active_block.is_none() {
-                    active_block = Some(ActiveBlock::new(
-                        SemanticRole::Body,
-                        BlockKind::Paragraph,
-                        span,
-                    ));
+                    let (role, kind) = if blockquote_depth > 0 {
+                        (SemanticRole::BlockQuote, BlockKind::BlockQuote)
+                    } else {
+                        (body_role, BlockKind::Paragraph)
+                    };
+                    active_block = Some(ActiveBlock::new(role, kind, span));
                 } else if let Some(ref mut ab) = active_block {
                     if !ab.runs.is_empty() {
                         ab.push_text(" ", &RunStyle::default());
@@ -214,15 +345,25 @@ pub fn parse_markdown(
                 list_stack.pop();
             }
             Event::Start(Tag::Item) => {
-                let prefix = match list_stack.last_mut() {
+                let level = list_stack.len().saturating_sub(1) as u8;
+                let (ordered, index, prefix) = match list_stack.last_mut() {
                     Some(Some(num)) => {
-                        let p = format!("{num}. ");
+                        let current = *num;
                         *num += 1;
-                        p
+                        (true, Some(current), format!("{current}. "))
                     }
-                    _ => "• ".to_string(),
+                    _ => (false, None, "• ".to_string()),
                 };
-                let mut ab = ActiveBlock::new(SemanticRole::Body, BlockKind::Paragraph, span);
+                let role = default_body_role.unwrap_or(SemanticRole::ListItem);
+                let mut ab = ActiveBlock::new(
+                    role,
+                    BlockKind::ListItem {
+                        ordered,
+                        index,
+                        level,
+                    },
+                    span,
+                );
                 ab.push_text(&prefix, &RunStyle::default());
                 active_block = Some(ab);
             }
@@ -273,16 +414,16 @@ pub fn parse_markdown(
                 diagnostics.push(Diagnostic::error(
                     "E1001",
                     &span,
-                    line_snippet(input, line),
-                    format!("Phase 0 暂不支持该 Markdown 块/行内语法: {:?}", unsupported),
-                    "表格、图片、公式、脚注与引用将在 Phase 2 支持；请先使用标题、段落、列表与基础行内格式。",
+                    line_snippet(input, rel_line),
+                    format!("当前阶段暂不支持该 Markdown 块/行内语法: {:?}", unsupported),
+                    "表格、图片、公式、脚注与引用将在 Phase 2 支持；请先使用标题、段落、引文块、语义槽位、列表与基础行内格式。",
                 ));
             }
             Event::Html(_) | Event::InlineHtml(_) => {
                 diagnostics.push(Diagnostic::error(
                     "E1002",
                     &span,
-                    line_snippet(input, line),
+                    line_snippet(input, rel_line),
                     "底稿中不允许嵌入原始 HTML 标签",
                     "请改用增强版 Markdown 语义语法或模板规则控制排版。",
                 ));
@@ -469,7 +610,7 @@ fn is_cjk_char(ch: char) -> bool {
     matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
 }
 
-fn byte_offset_to_line_col(input: &str, byte_offset: usize) -> (usize, usize) {
+pub(crate) fn byte_offset_to_line_col(input: &str, byte_offset: usize) -> (usize, usize) {
     let clamped = byte_offset.min(input.len());
     let prefix = &input[..clamped];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -481,7 +622,7 @@ fn byte_offset_to_line_col(input: &str, byte_offset: usize) -> (usize, usize) {
     (line, col)
 }
 
-fn line_snippet(input: &str, line: usize) -> String {
+pub(crate) fn line_snippet(input: &str, line: usize) -> String {
     input
         .lines()
         .nth(line.saturating_sub(1))
@@ -514,24 +655,60 @@ mod tests {
             .text_runs()
             .iter()
             .any(|r| r.style.code && r.text == "cargo test"));
-        assert!(
-            blocks[1]
-                .text_runs()
-                .iter()
-                .any(|r| r.style.subscript && r.text == "2"),
-            "actual runs: {:?}",
-            blocks[1].text_runs()
-        );
-        assert!(
-            blocks[1]
-                .text_runs()
-                .iter()
-                .any(|r| r.style.superscript && r.text == "2"),
-            "actual runs: {:?}",
-            blocks[1].text_runs()
-        );
+        assert!(blocks[1]
+            .text_runs()
+            .iter()
+            .any(|r| r.style.subscript && r.text == "2"));
+        assert!(blocks[1]
+            .text_runs()
+            .iter()
+            .any(|r| r.style.superscript && r.text == "2"));
+        assert_eq!(blocks[3].role, SemanticRole::ListItem);
         assert_eq!(blocks[3].plain_text(), "1. 第一点");
         assert_eq!(blocks[4].plain_text(), "2. 第二点");
+    }
+
+    #[test]
+    fn parses_semantic_slots_and_block_quotes_with_exact_lines() {
+        let src = "# 引言\n\n::: abstract {lang=zh}\n这是中文摘要。\n:::\n\n> 一段法学经典引文。\n";
+        let blocks = parse_markdown("01.md", src, 0).expect("should parse");
+        assert_eq!(blocks.len(), 3);
+        match &blocks[1].kind {
+            BlockKind::Slot {
+                lang,
+                blind_hide,
+                children,
+                ..
+            } => {
+                assert_eq!(lang.as_deref(), Some("zh"));
+                assert!(!blind_hide);
+                assert_eq!(children.len(), 1);
+                assert_eq!(children[0].role, SemanticRole::Abstract);
+                assert_eq!(children[0].span.line, 4);
+                assert_eq!(children[0].plain_text(), "这是中文摘要。");
+            }
+            _ => panic!("expected slot block"),
+        }
+        assert_eq!(blocks[2].role, SemanticRole::BlockQuote);
+        assert_eq!(blocks[2].kind, BlockKind::BlockQuote);
+        assert_eq!(blocks[2].span.line, 7);
+    }
+
+    #[test]
+    fn minimal_paper_fixture_passes_lint_cleanly() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/minimal_paper.md");
+        let src = fs::read_to_string(path).expect("read fixture");
+        let blocks = parse_markdown("minimal_paper.md", &src, 0).expect("parse ok");
+        let doc = Document {
+            schema_version: SCHEMA_VERSION.to_string(),
+            title: "minimal".to_string(),
+            language: "zh-CN".to_string(),
+            blocks,
+            footnotes: Vec::new(),
+        };
+        let diags = check_document_lints(&doc);
+        assert!(diags.is_empty(), "unexpected lint diagnostics: {diags:?}");
     }
 
     #[test]
