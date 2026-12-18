@@ -1,13 +1,17 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use dw_model::{
-    Block, BlockKind, Diagnostic, ProjectConfig, ResolvedStyles, RuleLayer, SemanticRole,
-    SemanticTarget, StyleChangePlan, TargetResolution,
+    BibliographyFormat, Block, BlockKind, Diagnostic, ProjectConfig, ResolvedStyles, RuleLayer,
+    SemanticRole, SemanticTarget, SourceSpan, StyleChangePlan, TargetResolution,
 };
-use dw_ooxml::{compile_to_docx_bytes, write_docx_atomic, WriteOutcome};
+use dw_ooxml::{
+    compile_to_docx_bytes_with_context, extract_bibliography_keys, write_docx_atomic,
+    CompileContext, WriteOutcome,
+};
 use dw_source::{
-    check_document_lints, load_project_config, load_project_document, parse_cli_override,
-    plan_style_change, resolve_style_target, resolve_styles, save_project_config,
-    validate_and_canonicalize_plan, PAGE_PROPERTIES, ROLE_PROPERTIES,
+    check_document_lints_with_project_dir, collect_citation_keys, load_project_config,
+    load_project_document, parse_cli_override, plan_style_change, resolve_style_target,
+    resolve_styles, save_project_config, validate_and_canonicalize_plan, PAGE_PROPERTIES,
+    ROLE_PROPERTIES,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -302,6 +306,111 @@ fn read_config_raw(dir: &Path) -> Option<String> {
 
 fn config_display_path(dir: &Path) -> String {
     dir.join("docxwright.toml").display().to_string()
+}
+
+fn load_bibliography_raw(
+    dir: &Path,
+    config: &ProjectConfig,
+) -> Result<Option<(String, BibliographyFormat, String)>, Diagnostic> {
+    let Some(ref rel) = config.project.bibliography else {
+        return Ok(None);
+    };
+    let rel_trimmed = rel.trim();
+    if rel_trimmed.is_empty() {
+        return Ok(None);
+    }
+    let cfg_path = config_display_path(dir);
+    let span = SourceSpan::new(&cfg_path, 1, 1);
+    let path_obj = Path::new(rel_trimmed);
+    if path_obj.is_absolute()
+        || path_obj
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(Diagnostic::error(
+            "E0007",
+            &span,
+            rel_trimmed,
+            format!("文献库路径存在不安全越界 `{rel_trimmed}`"),
+            "请在 docxwright.toml 中使用项目目录内的相对路径（如 `references.bib`）。",
+        ));
+    }
+    let full = dir.join(path_obj);
+    let raw = fs::read_to_string(&full).map_err(|err| {
+        Diagnostic::error(
+            "E0007",
+            &span,
+            rel_trimmed,
+            format!("无法读取文献库文件 `{rel_trimmed}`: {err}"),
+            "请确认路径存在且为 UTF-8 编码，或暂移除 `project.bibliography`。",
+        )
+    })?;
+    let format = match full
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("bib") | Some("bibtex") => BibliographyFormat::BibTex,
+        Some("yaml") | Some("yml") => BibliographyFormat::HayagrivaYaml,
+        Some("json") | Some("csljson") => BibliographyFormat::CslJson,
+        _ => BibliographyFormat::BibTex,
+    };
+    Ok(Some((raw, format, rel_trimmed.to_string())))
+}
+
+fn check_bibliography_crossrefs(
+    dir: &Path,
+    config: &ProjectConfig,
+    doc: &dw_model::Document,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<(String, BibliographyFormat)> {
+    let loaded = match load_bibliography_raw(dir, config) {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(diag) => {
+            diagnostics.push(diag);
+            return None;
+        }
+    };
+    let (raw, format, rel_name) = loaded;
+    let bib_keys = match extract_bibliography_keys(&raw, format) {
+        Ok(keys) => keys,
+        Err(err) => {
+            diagnostics.push(Diagnostic::error(
+                "E0007",
+                &SourceSpan::new(&rel_name, 1, 1),
+                "",
+                format!("文献库解析失败: {err}"),
+                "请检查 BibTeX / YAML / CSL-JSON 语法完整性。",
+            ));
+            return None;
+        }
+    };
+    let cited_keys = collect_citation_keys(doc);
+    for key in &cited_keys {
+        if !bib_keys.contains(key) {
+            diagnostics.push(Diagnostic::error(
+                "E3052",
+                &SourceSpan::new(&rel_name, 1, 1),
+                format!("@{key}"),
+                format!("正文引用了文献 `@{key}`，但文献库 `{rel_name}` 中未定义"),
+                "请在文献库中补齐该条目，或修正正文引用键名。",
+            ));
+        }
+    }
+    for key in &bib_keys {
+        if !cited_keys.contains(key) {
+            diagnostics.push(Diagnostic::warning(
+                "W3142",
+                &SourceSpan::new(&rel_name, 1, 1),
+                key,
+                format!("文献库条目 `{key}` 未在正文中被引用（孤立文献）"),
+                "如不需要可在投稿前清理，或在正文中补充 `[@key]` 引用。",
+            ));
+        }
+    }
+    Some((raw, format))
 }
 
 fn cmd_outline(dir: &Path, format: OutputFormat) -> ExitCode {
@@ -826,7 +935,8 @@ fn cmd_check(dir: &Path, strict_flag: bool, format: OutputFormat) -> ExitCode {
         &[],
         Some(&doc),
     );
-    diagnostics.extend(check_document_lints(&doc));
+    diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
+    let _ = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
 
     let errors = diagnostics.iter().filter(|d| d.is_error()).count();
     let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();
@@ -935,7 +1045,8 @@ fn cmd_build(
         &cli_overrides,
         Some(&doc),
     );
-    diagnostics.extend(check_document_lints(&doc));
+    diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
+    let bibliography_raw = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
 
     let has_errors = diagnostics.iter().any(Diagnostic::is_error);
     let has_warnings = diagnostics.iter().any(Diagnostic::is_warning);
@@ -994,8 +1105,15 @@ fn cmd_build(
         return ExitCode::SUCCESS;
     }
 
-    let bytes = match compile_to_docx_bytes(&doc, &styles, config.build.embed_anchors) {
-        Ok(b) => b,
+    let ctx = CompileContext {
+        project_dir: Some(dir.to_path_buf()),
+        bibliography_raw,
+        embed_anchors: config.build.embed_anchors,
+        blind_mode: config.project.blind_mode,
+        ..CompileContext::default()
+    };
+    let report = match compile_to_docx_bytes_with_context(&doc, &styles, &ctx) {
+        Ok(r) => r,
         Err(err) => {
             print_build_report(
                 format,
@@ -1014,6 +1132,8 @@ fn cmd_build(
             return ExitCode::FAILURE;
         }
     };
+    diagnostics.extend(report.diagnostics);
+    let bytes = report.bytes;
 
     match write_docx_atomic(&target, &bytes) {
         Ok(WriteOutcome::Written { path }) => {

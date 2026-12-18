@@ -250,6 +250,7 @@ dependencies = [
  "hayagriva",
  "image",
  "quick-xml 0.37.5",
+ "serde_json",
  "tex2word-math",
  "thiserror",
  "zip",
