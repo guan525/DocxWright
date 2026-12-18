@@ -255,25 +255,8 @@ try {
     $word.DisplayAlerts = $displayAlerts
     try { $word.AutomationSecurity = 3 } catch {}
 
-    $missing = [System.Reflection.Missing]::Value
-    $readOnly = (-not $saveDocx)
-    $doc = $word.Documents.Open(
-        $docxPath,
-        $false,
-        $readOnly,
-        $false,
-        $missing,
-        $missing,
-        $false,
-        $missing,
-        $missing,
-        $missing,
-        $missing,
-        $false,
-        $openAndRepair,
-        $missing,
-        $true
-    )
+    $readOnly = [bool](-not $saveDocx)
+    $doc = $word.Documents.Open($docxPath, $false, $readOnly, $false, '', '', $false, '', '', 0, 0, $false, $openAndRepair)
 
     $null = $doc.Fields.Update()
     foreach ($toc in @($doc.TablesOfContents)) {
