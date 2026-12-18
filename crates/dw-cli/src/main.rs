@@ -1,12 +1,12 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use dw_model::{
-    BibliographyFormat, BlindConfig, Block, BlockKind, Diagnostic, ProjectConfig, ResolvedStyles,
-    RuleLayer, SemanticRole, SemanticTarget, SourceSpan, StyleChangePlan, TargetResolution,
-    TemplatePackage,
+    BibliographyFormat, BlindConfig, Block, BlockKind, Diagnostic, Document, InlineNode,
+    PageFingerprint, PageRenderRequest, ProjectConfig, ResolvedStyles, RuleLayer, SemanticRole,
+    SemanticTarget, SourceSpan, StyleChangePlan, TargetResolution, TemplatePackage, WordComOptions,
 };
 use dw_ooxml::{
-    compile_to_docx_bytes_with_context, extract_bibliography_keys, write_docx_atomic,
-    CompileContext, WriteOutcome,
+    compile_to_docx_bytes_with_context, compile_track_changes_diff, extract_bibliography_keys,
+    write_docx_atomic, CompileContext, TrackChangesOptions, WriteOutcome,
 };
 use dw_source::{
     check_document_lints_with_project_dir, collect_citation_keys, load_project_config,
@@ -14,10 +14,19 @@ use dw_source::{
     resolve_styles, save_project_config, validate_and_canonicalize_plan, PAGE_PROPERTIES,
     ROLE_PROPERTIES,
 };
+use dw_sync::{
+    apply_safe_word_edits_preview, build_baseline, draft_response_letter, format_patch_preview,
+    load_baseline, save_baseline, sync_docx_against_source_with_threshold,
+    DEFAULT_MIN_CONFIDENCE_BP,
+};
 use dw_template::{
     check_required_slots, external_citation_diagnostics, extract_shell_docx, inspect_docx_file,
     load_template_package, sanitize_docx_with_report, save_template_package,
     synthetic_elsevier_nn_manifest, synthetic_ieee_tpami_manifest, DEFAULT_STRIP_METADATA_FIELDS,
+};
+use dw_winword::{
+    load_page_fingerprints, refresh_fields_and_export_qa, refresh_fields_in_place,
+    save_page_fingerprints, sha256_hex,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -94,6 +103,72 @@ enum Commands {
         /// Build in blind-review mode (hide flagged slots and scrub document metadata)
         #[arg(long)]
         blind: bool,
+        /// Refresh all native Word fields (TOC/SEQ/REF) via local Microsoft Word COM after writing
+        #[arg(long)]
+        refresh_fields: bool,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Synchronize advisor/reviewer edits, comments, and revisions from a .docx back toward source
+    Sync {
+        /// Path to the edited .docx returned from Microsoft Word or WPS
+        #[arg(long)]
+        input: PathBuf,
+        /// Project root directory
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Minimum fuzzy alignment confidence in basis points (0..=10000)
+        #[arg(long, default_value_t = DEFAULT_MIN_CONFIDENCE_BP)]
+        min_confidence: u16,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Generate an on-demand Track Changes (<w:ins>/<w:del>) review .docx against baseline
+    Diff {
+        /// Emit native Word Track Changes markup (.docx)
+        #[arg(long)]
+        track_changes: bool,
+        /// Project root directory
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Optional base project directory to diff against instead of `.docxwright/baseline/`
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        /// Output path for the Track Changes review .docx
+        #[arg(short, long, default_value = "output/diff_review.docx")]
+        output: PathBuf,
+        /// Author name recorded on Track Changes markup
+        #[arg(long, default_value = "DocxWright")]
+        author: String,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Refresh fields via Word COM and run incremental PDF/PNG visual QA (ADR-009)
+    Inspect {
+        /// Render changed pages (and adjacent context pages) to PNG via WinRT Windows.Data.Pdf
+        #[arg(long)]
+        render_pages: bool,
+        /// Force full re-render of every page
+        #[arg(long)]
+        all_pages: bool,
+        /// Target DPI for PNG rendering
+        #[arg(long, default_value_t = 150)]
+        dpi: u32,
+        /// Word COM timeout in seconds
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Optional input .docx path (defaults to config `build.output`)
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Output directory for exported PDF and PNG pages
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        /// Project root directory
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -329,8 +404,57 @@ fn main() -> ExitCode {
             dry_run,
             overrides,
             blind,
+            refresh_fields,
             format,
-        } => cmd_build(&dir, output.as_deref(), dry_run, &overrides, blind, format),
+        } => cmd_build(
+            &dir,
+            output.as_deref(),
+            dry_run,
+            &overrides,
+            blind,
+            refresh_fields,
+            format,
+        ),
+        Commands::Sync {
+            input,
+            dir,
+            min_confidence,
+            format,
+        } => cmd_sync(&dir, &input, min_confidence, format),
+        Commands::Diff {
+            track_changes,
+            dir,
+            base_dir,
+            output,
+            author,
+            format,
+        } => cmd_diff(
+            &dir,
+            base_dir.as_deref(),
+            &output,
+            &author,
+            track_changes,
+            format,
+        ),
+        Commands::Inspect {
+            render_pages,
+            all_pages,
+            dpi,
+            timeout,
+            input,
+            output_dir,
+            dir,
+            format,
+        } => cmd_inspect(
+            &dir,
+            input.as_deref(),
+            output_dir.as_deref(),
+            render_pages,
+            all_pages,
+            dpi,
+            timeout,
+            format,
+        ),
     }
 }
 
@@ -1348,6 +1472,7 @@ fn cmd_build(
     dry_run: bool,
     raw_cli_overrides: &[String],
     blind_flag: bool,
+    refresh_fields_flag: bool,
     format: OutputFormat,
 ) -> ExitCode {
     let config = match load_project_config(dir) {
@@ -1553,7 +1678,25 @@ fn cmd_build(
             });
         match sanitize_docx_with_report(&report.bytes, &blind_cfg) {
             Ok(san) => {
+                let has_blind_error = san.residual_diagnostics.iter().any(Diagnostic::is_error);
                 diagnostics.extend(san.residual_diagnostics);
+                if has_blind_error {
+                    print_build_report(
+                        format,
+                        &BuildReport {
+                            ok: false,
+                            dry_run: false,
+                            output: None,
+                            fallback_used: false,
+                            blocks: block_count,
+                            page_summary,
+                            applied_cli_overrides: raw_cli_overrides.to_vec(),
+                            message: "盲审脱敏扫描检测到敏感信息残留，已阻断写盘".to_string(),
+                            diagnostics,
+                        },
+                    );
+                    return ExitCode::FAILURE;
+                }
                 san.bytes
             }
             Err(err) => {
@@ -1578,8 +1721,34 @@ fn cmd_build(
         report.bytes
     };
 
+    let do_refresh = refresh_fields_flag || config.build.refresh_fields;
     match write_docx_atomic(&target, &bytes) {
         Ok(WriteOutcome::Written { path }) => {
+            if !effective_blind {
+                let baseline = build_baseline(&doc, &bytes, "local");
+                let _ = save_baseline(dir, &baseline);
+                save_baseline_doc_snapshot(dir, &doc);
+            }
+            if do_refresh {
+                if let Err(err) = refresh_fields_in_place(&path, &WordComOptions::default()) {
+                    diagnostics.push(err.to_diagnostic(&path.display().to_string()));
+                    print_build_report(
+                        format,
+                        &BuildReport {
+                            ok: false,
+                            dry_run: false,
+                            output: Some(path.display().to_string()),
+                            fallback_used: false,
+                            blocks: block_count,
+                            page_summary,
+                            applied_cli_overrides: raw_cli_overrides.to_vec(),
+                            message: format!("Word COM 域刷新失败: {err}"),
+                            diagnostics,
+                        },
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
             print_build_report(
                 format,
                 &BuildReport {
@@ -1637,6 +1806,639 @@ fn cmd_build(
                 },
             );
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn save_baseline_doc_snapshot(dir: &Path, doc: &Document) {
+    let base_dir = dir.join(".docxwright").join("baseline");
+    if fs::create_dir_all(&base_dir).is_ok() {
+        if let Ok(json) = serde_json::to_string_pretty(doc) {
+            let target = base_dir.join("latest_doc.json");
+            let tmp = base_dir.join(format!(".latest_doc.json.{}.tmp", std::process::id()));
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &target);
+            }
+        }
+    }
+}
+
+fn load_baseline_doc_snapshot(dir: &Path) -> Option<Document> {
+    let doc_path = dir
+        .join(".docxwright")
+        .join("baseline")
+        .join("latest_doc.json");
+    if let Ok(raw) = fs::read_to_string(&doc_path) {
+        if let Ok(d) = serde_json::from_str::<Document>(&raw) {
+            return Some(d);
+        }
+    }
+    let snap = load_baseline(dir).ok()?;
+    let blocks = snap
+        .entries
+        .into_iter()
+        .map(|e| Block {
+            id: e.block_id,
+            para_id: e.para_id,
+            role: e.role,
+            kind: match e.role.heading_level() {
+                Some(level) => BlockKind::Heading { level },
+                None => BlockKind::Paragraph,
+            },
+            label: e
+                .bookmark_name
+                .map(|b| b.trim_start_matches("dw_").to_string()),
+            inlines: vec![InlineNode::plain(e.plain_text_preview)],
+            span: e.span,
+        })
+        .collect();
+    Some(Document {
+        blocks,
+        ..Document::default()
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct SyncCliReport {
+    ok: bool,
+    auto_merged_count: usize,
+    conflict_count: usize,
+    comment_count: usize,
+    revision_count: usize,
+    external_citation_count: usize,
+    patch_preview: String,
+    result: Option<dw_model::SyncResult>,
+    response_letter: Vec<dw_model::ResponseLetterEntry>,
+    message: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat) -> ExitCode {
+    let config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            print_sync_report(
+                format,
+                &SyncCliReport {
+                    ok: false,
+                    auto_merged_count: 0,
+                    conflict_count: 0,
+                    comment_count: 0,
+                    revision_count: 0,
+                    external_citation_count: 0,
+                    patch_preview: String::new(),
+                    result: None,
+                    response_letter: Vec::new(),
+                    message: "读取项目配置失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let doc = match load_project_document(dir, &config) {
+        Ok(d) => d,
+        Err(diagnostics) => {
+            print_sync_report(
+                format,
+                &SyncCliReport {
+                    ok: false,
+                    auto_merged_count: 0,
+                    conflict_count: 0,
+                    comment_count: 0,
+                    revision_count: 0,
+                    external_citation_count: 0,
+                    patch_preview: String::new(),
+                    result: None,
+                    response_letter: Vec::new(),
+                    message: "读取当前底稿失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let baseline = match load_baseline(dir) {
+        Ok(b) => b,
+        Err(err) => {
+            print_sync_report(
+                format,
+                &SyncCliReport {
+                    ok: false,
+                    auto_merged_count: 0,
+                    conflict_count: 0,
+                    comment_count: 0,
+                    revision_count: 0,
+                    external_citation_count: 0,
+                    patch_preview: String::new(),
+                    result: None,
+                    response_letter: Vec::new(),
+                    message: format!(
+                        "未找到或无法读取基线快照: {err}（请先执行 `docxwright build`）"
+                    ),
+                    diagnostics: Vec::new(),
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let docx_bytes = match fs::read(input) {
+        Ok(b) => b,
+        Err(err) => {
+            print_sync_report(
+                format,
+                &SyncCliReport {
+                    ok: false,
+                    auto_merged_count: 0,
+                    conflict_count: 0,
+                    comment_count: 0,
+                    revision_count: 0,
+                    external_citation_count: 0,
+                    patch_preview: String::new(),
+                    result: None,
+                    response_letter: Vec::new(),
+                    message: format!("无法读取输入 .docx `{}`: {err}", input.display()),
+                    diagnostics: Vec::new(),
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let sync_result =
+        match sync_docx_against_source_with_threshold(&baseline, &doc, &docx_bytes, min_confidence)
+        {
+            Ok(r) => r,
+            Err(err) => {
+                print_sync_report(
+                    format,
+                    &SyncCliReport {
+                        ok: false,
+                        auto_merged_count: 0,
+                        conflict_count: 0,
+                        comment_count: 0,
+                        revision_count: 0,
+                        external_citation_count: 0,
+                        patch_preview: String::new(),
+                        result: None,
+                        response_letter: Vec::new(),
+                        message: format!("回流解析失败: {err}"),
+                        diagnostics: Vec::new(),
+                    },
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+    let patches = apply_safe_word_edits_preview(&baseline, &doc, &docx_bytes).unwrap_or_default();
+    let patch_preview = format_patch_preview(&patches);
+    let response_letter = draft_response_letter(&sync_result.todos, &sync_result.comments);
+
+    let auto_merged_count = sync_result.auto_merged_blocks.len();
+    let conflict_count = sync_result.conflicts.len();
+    let comment_count = sync_result.comments.len();
+    let revision_count = sync_result.revisions.len();
+    let external_citation_count = sync_result.external_citations.len();
+    let diagnostics = sync_result.diagnostics.clone();
+    let ok = conflict_count == 0;
+    let message = if ok {
+        format!(
+            "同步分析完成：自动合并 {auto_merged_count} 块，批注 {comment_count} 条，修订 {revision_count} 处，第三方文献域 {external_citation_count} 处"
+        )
+    } else {
+        format!(
+            "检测到 {conflict_count} 处三方合并冲突（绝不静默覆盖），自动合并候选 {auto_merged_count} 块"
+        )
+    };
+
+    print_sync_report(
+        format,
+        &SyncCliReport {
+            ok,
+            auto_merged_count,
+            conflict_count,
+            comment_count,
+            revision_count,
+            external_citation_count,
+            patch_preview,
+            result: Some(sync_result),
+            response_letter,
+            message,
+            diagnostics,
+        },
+    );
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DiffCliReport {
+    ok: bool,
+    output: Option<String>,
+    inserted_blocks: usize,
+    deleted_blocks: usize,
+    modified_blocks: usize,
+    total_revisions: usize,
+    message: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn cmd_diff(
+    dir: &Path,
+    base_dir: Option<&Path>,
+    output: &Path,
+    author: &str,
+    track_changes: bool,
+    format: OutputFormat,
+) -> ExitCode {
+    if !track_changes {
+        print_diff_report(
+            format,
+            &DiffCliReport {
+                ok: false,
+                output: None,
+                inserted_blocks: 0,
+                deleted_blocks: 0,
+                modified_blocks: 0,
+                total_revisions: 0,
+                message: "请指定 `--track-changes` 以生成原生红线修订对比稿".to_string(),
+                diagnostics: Vec::new(),
+            },
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            print_diff_report(
+                format,
+                &DiffCliReport {
+                    ok: false,
+                    output: None,
+                    inserted_blocks: 0,
+                    deleted_blocks: 0,
+                    modified_blocks: 0,
+                    total_revisions: 0,
+                    message: "读取项目配置失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let curr_doc = match load_project_document(dir, &config) {
+        Ok(d) => d,
+        Err(diagnostics) => {
+            print_diff_report(
+                format,
+                &DiffCliReport {
+                    ok: false,
+                    output: None,
+                    inserted_blocks: 0,
+                    deleted_blocks: 0,
+                    modified_blocks: 0,
+                    total_revisions: 0,
+                    message: "读取当前底稿失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let base_doc = if let Some(bdir) = base_dir {
+        match load_project_config(bdir).and_then(|c| load_project_document(bdir, &c)) {
+            Ok(d) => d,
+            Err(diagnostics) => {
+                print_diff_report(
+                    format,
+                    &DiffCliReport {
+                        ok: false,
+                        output: None,
+                        inserted_blocks: 0,
+                        deleted_blocks: 0,
+                        modified_blocks: 0,
+                        total_revisions: 0,
+                        message: format!("无法读取基线目录 `{}`", bdir.display()),
+                        diagnostics,
+                    },
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Some(d) = load_baseline_doc_snapshot(dir) {
+        d
+    } else {
+        print_diff_report(
+            format,
+            &DiffCliReport {
+                ok: false,
+                output: None,
+                inserted_blocks: 0,
+                deleted_blocks: 0,
+                modified_blocks: 0,
+                total_revisions: 0,
+                message: "未找到基线快照（请先运行 `docxwright build`，或传 `--base-dir`）"
+                    .to_string(),
+                diagnostics: Vec::new(),
+            },
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let raw_cfg = read_config_raw(dir);
+    let cfg_path = config_display_path(dir);
+    let mut tpl_diags = Vec::new();
+    let tpl_pkg = load_optional_template(dir, &config, &mut tpl_diags);
+    let (styles, mut diagnostics) = resolve_styles(
+        &config,
+        &cfg_path,
+        raw_cfg.as_deref(),
+        tpl_pkg.as_ref().map(|p| &p.manifest),
+        &[],
+        Some(&curr_doc),
+    );
+    diagnostics.extend(tpl_diags);
+
+    let opts = TrackChangesOptions {
+        author: author.to_string(),
+        embed_anchors: config.build.embed_anchors,
+        ..TrackChangesOptions::default()
+    };
+    let report = match compile_track_changes_diff(&base_doc, &curr_doc, &styles, &opts) {
+        Ok(r) => r,
+        Err(err) => {
+            print_diff_report(
+                format,
+                &DiffCliReport {
+                    ok: false,
+                    output: None,
+                    inserted_blocks: 0,
+                    deleted_blocks: 0,
+                    modified_blocks: 0,
+                    total_revisions: 0,
+                    message: format!("生成修订对比稿失败: {err}"),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let target = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        dir.join(output)
+    };
+    match write_docx_atomic(&target, &report.bytes) {
+        Ok(WriteOutcome::Written { path })
+        | Ok(WriteOutcome::WrittenPreviewFallback {
+            written_path: path, ..
+        }) => {
+            print_diff_report(
+                format,
+                &DiffCliReport {
+                    ok: true,
+                    output: Some(path.display().to_string()),
+                    inserted_blocks: report.inserted_blocks,
+                    deleted_blocks: report.deleted_blocks,
+                    modified_blocks: report.modified_blocks,
+                    total_revisions: report.total_revisions,
+                    message: format!(
+                        "已生成红线修订对比稿: {}（新增 {}、删除 {}、修改 {}、共 {} 处修订）",
+                        path.display(),
+                        report.inserted_blocks,
+                        report.deleted_blocks,
+                        report.modified_blocks,
+                        report.total_revisions
+                    ),
+                    diagnostics,
+                },
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_diff_report(
+                format,
+                &DiffCliReport {
+                    ok: false,
+                    output: None,
+                    inserted_blocks: 0,
+                    deleted_blocks: 0,
+                    modified_blocks: 0,
+                    total_revisions: 0,
+                    message: format!("写入修订对比稿失败: {err}"),
+                    diagnostics,
+                },
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct InspectCliReport {
+    ok: bool,
+    qa: Option<dw_model::VisualQaReport>,
+    message: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_inspect(
+    dir: &Path,
+    input_override: Option<&Path>,
+    output_dir_override: Option<&Path>,
+    render_pages: bool,
+    all_pages: bool,
+    dpi: u32,
+    timeout: u64,
+    format: OutputFormat,
+) -> ExitCode {
+    if !render_pages {
+        print_inspect_report(
+            format,
+            &InspectCliReport {
+                ok: false,
+                qa: None,
+                message: "请指定 `--render-pages` 执行 Word COM 域刷新与增量页面视觉质检"
+                    .to_string(),
+                diagnostics: Vec::new(),
+            },
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let config = match load_project_config(dir) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            print_inspect_report(
+                format,
+                &InspectCliReport {
+                    ok: false,
+                    qa: None,
+                    message: "读取项目配置失败".to_string(),
+                    diagnostics,
+                },
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let doc = load_project_document(dir, &config).ok();
+    let docx_path = input_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join(&config.build.output));
+    let qa_dir = output_dir_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("output").join("qa_pages"));
+    let fp_path = dir
+        .join(".docxwright")
+        .join("cache")
+        .join("page_fingerprints.json");
+    let previous_fingerprints = load_page_fingerprints(&fp_path).unwrap_or_default();
+
+    // Approximate content fingerprint keyed to current document text; Word COM returns real PDF page count.
+    let current_hash = doc
+        .as_ref()
+        .map(|d| {
+            let joined: String = d
+                .iter_all_blocks()
+                .into_iter()
+                .map(Block::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            sha256_hex(joined.as_bytes())
+        })
+        .unwrap_or_default();
+    let current_fingerprints = if current_hash.is_empty() {
+        Vec::new()
+    } else {
+        vec![PageFingerprint {
+            page_number: 1,
+            content_hash: current_hash,
+            block_ids: doc
+                .as_ref()
+                .map(|d| {
+                    d.iter_all_blocks()
+                        .into_iter()
+                        .map(|b| b.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }]
+    };
+
+    let req = PageRenderRequest {
+        docx_path: docx_path.display().to_string(),
+        output_dir: qa_dir.display().to_string(),
+        all_pages,
+        previous_fingerprints,
+        neighbor_padding: 1,
+        com_options: WordComOptions {
+            display_alerts: false,
+            open_and_repair: false,
+            timeout_secs: timeout,
+            kill_orphan_on_timeout: true,
+            dpi,
+        },
+    };
+
+    match refresh_fields_and_export_qa(&req, &current_fingerprints) {
+        Ok(qa) => {
+            let updated_fps: Vec<PageFingerprint> = (1..=qa.diff.total_pages_after)
+                .map(|p| PageFingerprint {
+                    page_number: p,
+                    content_hash: current_fingerprints
+                        .first()
+                        .map(|f| f.content_hash.clone())
+                        .unwrap_or_default(),
+                    block_ids: Vec::new(),
+                })
+                .collect();
+            let _ = save_page_fingerprints(&fp_path, &updated_fps);
+            let diags = qa.warnings.clone();
+            let msg = format!(
+                "视觉质检完成：共 {} 页，full_render={}，输出目录 {}",
+                qa.diff.total_pages_after,
+                qa.diff.full_render_required,
+                qa_dir.display()
+            );
+            print_inspect_report(
+                format,
+                &InspectCliReport {
+                    ok: true,
+                    qa: Some(qa),
+                    message: msg,
+                    diagnostics: diags,
+                },
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let diag = err.to_diagnostic(&docx_path.display().to_string());
+            print_inspect_report(
+                format,
+                &InspectCliReport {
+                    ok: false,
+                    qa: None,
+                    message: format!("视觉质检失败: {err}"),
+                    diagnostics: vec![diag],
+                },
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_sync_report(format: OutputFormat, report: &SyncCliReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            for diag in &report.diagnostics {
+                eprintln!("{diag}");
+            }
+            if report.ok {
+                println!("OK: {}", report.message);
+            } else {
+                eprintln!("FAILED: {}", report.message);
+            }
+            if !report.patch_preview.is_empty() {
+                println!("{}", report.patch_preview);
+            }
+        }
+    }
+}
+
+fn print_diff_report(format: OutputFormat, report: &DiffCliReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            for diag in &report.diagnostics {
+                eprintln!("{diag}");
+            }
+            if report.ok {
+                println!("OK: {}", report.message);
+            } else {
+                eprintln!("FAILED: {}", report.message);
+            }
+        }
+    }
+}
+
+fn print_inspect_report(format: OutputFormat, report: &InspectCliReport) {
+    match format {
+        OutputFormat::Json => print_json(report),
+        OutputFormat::Text => {
+            for diag in &report.diagnostics {
+                eprintln!("{diag}");
+            }
+            if report.ok {
+                println!("OK: {}", report.message);
+            } else {
+                eprintln!("FAILED: {}", report.message);
+            }
         }
     }
 }
