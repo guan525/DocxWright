@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: fmt, clippy & test (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Cargo.toml exists
+        id: check_cargo
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.toml") {
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+            Write-Host "No Cargo.toml yet; skipping Rust checks."
+          }
+
+      - name: Check formatting
+        if: steps.check_cargo.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        if: steps.check_cargo.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests (cloud-safe; Word COM tests are #[ignore])
+        if: steps.check_cargo.outputs.exists == 'true'
+        run: cargo test --workspace

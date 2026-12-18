@@ -5,6 +5,7 @@
 # DocxWright generated outputs & local caches
 /output/
 /.docxwright/cache/
+/tests/fixtures/local/
 
 # Microsoft Word temporary lock files
 ~$*.docx
