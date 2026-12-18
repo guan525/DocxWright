@@ -21,14 +21,13 @@
   - `dw-cli` 增强：新增 `outline`、`style set|list|unset`（含 `--dry-run` 与模糊词拒绝），升级 `check --strict` 与 `build --dry-run --override KEY=VALUE`。
   - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告、`cargo test --workspace` 全绿（25/25 通过，2 项 `#[ignore]` Word 测试另行通过），本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 干净打开双栏/颜色/居中覆盖产物并确认无残留 `WINWORD.EXE` 进程。
 
-## Phase 2：学术核心元素（表格、图片、公式、域与交叉引用、脚注）
+## Phase 2：学术核心元素（表格、图片、公式、域与交叉引用、脚注）— ✅ 已完成（`v0.3.0-phase2`）
 - **目标**：啃下学术论文真正难搞的原生 Word 元素。
-- **验收门槛**：
-  - 三线表、合并单元格、`tblHeader` 跨页重复表头、精准列宽；
-  - 图片插入、DPI 预检、等比例缩放、图/表题注与 `SEQ` + `REF` 原生交叉引用；
-  - 常用 LaTeX 数学公式 → Word 原生可编辑 OMML（含居中 + 右对齐编号）；
-  - 原生脚注（`footnotes.xml`）、自动目录域 `TOC` 与基础参考文献管线（优先复用调研后选定的成熟方案，支持 IEEE 与 GB/T 7714 关键规则测试）；
-  - 完整 `check` 体检（断号、孤立文献、标点混用、缺失图片、残留 TODO）。
+- **已完成与验收结果**：
+  - `dw-source` 增强：支持 `Table:` 三线管道表、`::: table` 跨行/跨列合并单元格（严格 `validate_table_grid` 校验重叠/列数不齐/越界）、独立图片块 `![alt](path){#fig:... width=... min-dpi=...}`、行内 `$...$` 与块级 `$$...$$ {#eq:...}` 公式（不误伤价格与 `\$`）、原生脚注 `[^fn]`（含跨文件重复拦截）、`@ref` 与 `[@cite]`（精准兼容中文全角标点紧邻）、`::: toc` / `::: references` 占位符及扩展体检（`E3001..E3052`、`W3101..W3104`）。
+  - `dw-ooxml` 增强：三线表/网格表/合并单元格（`w:gridSpan`、`w:vMerge`、`w:tblHeader`、`w:cantSplit`、相邻 `<w:tbl>` 自动插 2pt `<w:p>` 防 Word 合并）、PNG/JPEG/TIFF 图片嵌入与 `pHYs`/JFIF/Exif/IFD0 DPI 预检（低 DPI 报 `W3121`）、`MathConverter` trait + MIT 协议 `tex2word-math` 原生 OMML（14/14 高频学术公式零降级、严禁 `imagemath` 截图）、原生 `TOC`/`SEQ`/`REF` 域、原生 `footnotes.xml`（含 `separator`/`continuationSeparator` 与每页重编 `EachPage`）、`hayagriva`+`citationberg`（**禁用 `archive` 特性**）叠加 GB/T 7714 双语后处理（`等`/`et al.`）与 IEEE `[1], [5]`。
+  - `dw-cli` 接入：`check`/`build` 联动缺图/路径穿越（含 symlink 逃逸校验）、文献库双向检查（`E3052`/`W3142`）与 `CompileContext` 编译管线。
+  - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告、`cargo test --workspace` **48/48 通过**，本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 串行 3/3 通过且无 `WINWORD` 残留，零二进制入库。
 
 ## Phase 3：模板学习与双顶刊试金石（TPAMI + Neural Networks）
 - **目标**：实现 `dw-template`（`.docx` 模板解剖 + `shell.docx` 外壳复用 + `template.toml` 记忆包 + 必选结构槽位检查）。
