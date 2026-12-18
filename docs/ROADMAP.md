@@ -36,13 +36,13 @@
   - `dw-cli` 接入：新增 `template learn`（可选 `--extract-shell`）与 `template preset`（合成非版权等价 `ieee-tpami` / `elsevier-nn` 预设），`check`/`build` 自动安全加载模板包并支持 `--blind`。
   - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告、`cargo test --workspace` **59/59 通过**，本机 **Microsoft Word 16 COM（`OpenAndRepair=false`）** 串行 4/4 通过（含同一份底稿切换 TPAMI 双栏 Letter 与 Neural Networks 单栏 A4 连续行号样稿，`WINWORD` 零残留），零二进制与零受版权模板入库。
 
-## Phase 4：Windows Word COM 闭环、隐形锚点回流与按需修订 Diff
+## Phase 4：Windows Word COM 闭环、隐形锚点回流与按需修订 Diff — ✅ 已完成（`v0.5.0-phase4`）
 - **目标**：真正补齐“人机协同”与“视觉质检”最后两块拼图。
-- **验收门槛**：
-  - `dw-winword` 实现文件锁检测（自动切预览副本）、COM 自动刷新 `TOC`/`SEQ`/`REF` 域、导出 PDF 与逐页 PNG 截图（用于 AI 视觉检查超页/爆表）；
-  - 写入隐形锚点（`w14:paraId` + 基线映射）并实现 `dw-sync`：模拟在 Word 中修改段落、新增批注、拆分/重写段落（触发模糊对齐兜底），精准回流进底稿；
-  - 实现**三方合并冲突检测**（Base / Source / Word 改到同一段时显式报错，绝不静默覆盖）；
-  - 实现 `diff --track-changes`：按需生成带原生 `<w:ins>` / `<w:del>` 红线修订痕迹的对比稿，历史快照全程仅占极小纯文本空间。
+- **已完成与验收结果**：
+  - `dw-winword` 落地：零 `unsafe` Windows 文件锁探测与 `.preview.docx` 副本兜底、`MicrosoftWordBackend`（PowerShell 子进程隔离、`DisplayAlerts=0`、`AutomationSecurity=3`、`OpenAndRepair=false`、13 参数兼容签名、超时仅清理新起无窗口标题的 `WINWORD` 进程）、`WordBackend` trait、ADR-009 增量页面区间 diff 计算器，以及零外部依赖 WinRT `Windows.Data.Pdf` 逐页 PNG 渲染器（失败优雅降级 PDF-only `W5101`）。
+  - `dw-sync` 落地：`.docxwright/baseline/latest.json` 原子基线快照、安全 ZIP/XML 解压、`w14:paraId` → 原生书签 → 规范化指纹模糊对齐兜底（兼容 WPS 清空/替换 `paraId`）、批注/`commentsExtended.xml`/修订 `<w:ins>`/`<w:del>` 提取、三方合并冲突显式报告（绝不静默覆盖）、第三方文献域（Zotero/EndNote/NoteExpress/Mendeley）检测提醒 `W5001` 与 Response Letter 草稿。
+  - `dw-ooxml` + `dw-cli` 接入：新增按需 `<w:ins>`/`<w:del>` Track Changes Diff 生成器（中英混排 token 级对比 + `<w:trackRevisions/>`）、`sync`、`diff --track-changes`、`inspect --render-pages`、`build --refresh-fields`，并补齐盲审 `E4020` 敏感词残留写盘阻断与 Windows 文件锁回退单测。
+  - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告零 manifest hint、`cargo test --workspace` **93/93 通过**，本机 **Microsoft Word 16 COM + WinRT `Windows.Data.Pdf`** 串行 **6/6 通过**（含 4 页 PDF → PNG 与仅重渲染 `[1..=2]` 页增量断言，`WINWORD` 零残留），零二进制与零官方版权模板入库。
 
 ## Phase 5：MCP Server 封装与研究生杀手级体验
 - **目标**：让主流 AI Agent（如 Antigravity / Claude / Cursor 等）即插即用。
