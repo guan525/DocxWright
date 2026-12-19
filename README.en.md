@@ -8,7 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![Status](https://img.shields.io/badge/status-phase%200%20complete-brightgreen)](#current-status)
+[![Status](https://img.shields.io/badge/status-phase%204%20complete%20%28v0.5.1%29-brightgreen)](#current-status)
 [![Language](https://img.shields.io/badge/engine-Rust-orange)](#tech-stack--target-platform)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20Word-0078D4)](#tech-stack--target-platform)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -21,7 +21,21 @@
 
 ## Current Status
 
-**Phase 0 (`v0.1.0-phase0`) is complete and verified against Microsoft Word 16!** The `dw-model` / `dw-source` / `dw-ooxml` / `dw-cli` workspace now delivers a working `init → check → build` pipeline with Fail-Fast diagnostics, intraword sub/superscript, separated CJK/Latin fonts, `w14:paraId` anchors, and atomic writes with Windows file-lock preview fallback. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for Phase 1–4.
+**Phase 0–4 (up to `v0.5.1`) are complete and verified against Microsoft Word 16!** The `dw-model` / `dw-source` / `dw-ooxml` / `dw-template` / `dw-winword` / `dw-sync` / `dw-cli` workspace now delivers semantic addressing with dry-run ambiguity guards, three-line/merged tables, embedded images, native OMML equations, native footnotes, bilingual GB/T 7714 & IEEE citations, template learning & blind-review sanitization, Word COM field refresh + WinRT `Windows.Data.Pdf` incremental visual QA, round-trip sync with 3-way conflict reporting, and cell-level Track Changes diff. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the roadmap.
+
+### Quick CLI Examples
+
+```bash
+docxwright init my-paper
+docxwright outline --dir my-paper
+docxwright template learn --input path/to/template.docx --slug my-journal --extract-shell
+docxwright check --dir my-paper --strict
+docxwright style set --target heading.level3 --prop font.east_asia --value SimHei --dry-run --dir my-paper
+docxwright build --dir my-paper --refresh-fields
+docxwright diff --track-changes --dir my-paper -o output/diff_review.docx
+docxwright sync --input mentor_annotated.docx --dir my-paper
+docxwright inspect --dir my-paper --render-pages
+```
 
 ---
 

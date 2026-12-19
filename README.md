@@ -8,7 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![Status](https://img.shields.io/badge/status-phase%200%20complete-brightgreen)](#当前状态)
+[![Status](https://img.shields.io/badge/status-phase%204%20complete%20%28v0.5.1%29-brightgreen)](#当前状态)
 [![Language](https://img.shields.io/badge/engine-Rust-orange)](#技术栈与环境)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20Word-0078D4)](#技术栈与环境)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -21,7 +21,7 @@
 
 ## 当前状态
 
-**Phase 0（`v0.1.0-phase0`）已完成并通过真实 Microsoft Word 16 打开验证！** 已打通 `dw-model` / `dw-source` / `dw-ooxml` / `dw-cli` 端到端最小通路（`init → check → build`），支持严格 Fail-Fast 报错、词内上下标、中英文字体分离、`w14:paraId` 隐形锚点与原子写入（含 Windows 文件锁预览副本兜底）。下一步按 [ROADMAP.md](docs/ROADMAP.md) 推进 Phase 1~4。
+**Phase 0 ~ Phase 4（至 `v0.5.1`）已完成并通过真实 Microsoft Word 16 端到端验证！** 已打通 `dw-model` / `dw-source` / `dw-ooxml` / `dw-template` / `dw-winword` / `dw-sync` / `dw-cli` 全链路：语义寻址与防改错、三线表/合并单元格/图片/原生 OMML 公式/原生脚注/GB/T 7714 双语与 IEEE 引用、模板包学习与盲审脱敏、Word COM 域刷新 + WinRT `Windows.Data.Pdf` 增量视觉质检、双向锚点回流与三方冲突检测，以及表格单元格级 Track Changes Diff。进度详情见 [ROADMAP.md](docs/ROADMAP.md)。
 
 ---
 
@@ -88,32 +88,36 @@
 
 ---
 
-## 预期交互体验（规划中）
+## 常用 CLI 命令示例
 
 ```bash
 # 初始化论文项目
 docxwright init my-paper
 
+# 查看文档大纲与语义锚点
+docxwright outline --dir my-paper
+
 # 从学校/期刊模板样本学习并记忆成可复用模板包
-docxwright template learn --docx path/to/template.docx --out templates/ieee-tpami
+docxwright template learn --input path/to/template.docx --slug my-journal --extract-shell
 
 # 校验引用、图表标签与模板结构约束（AI 自修闭环）
-docxwright check
+docxwright check --dir my-paper --strict
 
 # 预览格式修改的影响范围（防改错）
-docxwright style set heading.level3.font="SimHei" heading.level3.size="12pt" --dry-run
+docxwright style set --target heading.level3 --prop font.east_asia --value SimHei --dry-run --dir my-paper
+docxwright style set --target heading.level3 --prop size --value 12pt --dry-run --dir my-paper
 
 # 编译生成带隐形锚点的原生 .docx，并调用 Word COM 刷新目录/域
-docxwright build --refresh-fields
+docxwright build --dir my-paper --refresh-fields
 
-# 按需生成带 Word 原生修订痕迹（Track Changes）的对比稿
-docxwright diff --track-changes -o output/diff_review.docx
+# 按需生成带 Word 原生修订痕迹（Track Changes，含表格单元格级）的对比稿
+docxwright diff --track-changes --dir my-paper -o output/diff_review.docx
 
 # 将导师在 Word 中的手改与批注精准回流进语义底稿（含三方冲突检测）
-docxwright sync --from mentor_annotated.docx
+docxwright sync --input mentor_annotated.docx --dir my-paper
 
 # 导出各页 PDF/PNG 截图，供多模态 AI 进行排版与爆页视觉质检
-docxwright inspect --render-pages
+docxwright inspect --dir my-paper --render-pages
 ```
 
 ---

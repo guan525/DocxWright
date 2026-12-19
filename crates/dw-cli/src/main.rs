@@ -492,7 +492,9 @@ fn init_project(dir: &Path, title: &str) -> std::io::Result<()> {
 }
 
 fn read_config_raw(dir: &Path) -> Option<String> {
-    fs::read_to_string(dir.join("docxwright.toml")).ok()
+    fs::read_to_string(dir.join("docxwright.toml"))
+        .ok()
+        .map(|s| dw_model::strip_utf8_bom(&s).to_string())
 }
 
 fn config_display_path(dir: &Path) -> String {
@@ -563,6 +565,7 @@ fn load_bibliography_raw(
             "请确认路径存在且为 UTF-8 编码，或暂移除 `project.bibliography`。",
         ))
     })?;
+    let raw = dw_model::strip_utf8_bom(&raw).to_string();
     let format = match full
         .extension()
         .and_then(|s| s.to_str())
@@ -1829,7 +1832,7 @@ fn load_baseline_doc_snapshot(dir: &Path) -> Option<Document> {
         .join("baseline")
         .join("latest_doc.json");
     if let Ok(raw) = fs::read_to_string(&doc_path) {
-        if let Ok(d) = serde_json::from_str::<Document>(&raw) {
+        if let Ok(d) = serde_json::from_str::<Document>(dw_model::strip_utf8_bom(&raw)) {
             return Some(d);
         }
     }

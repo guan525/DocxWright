@@ -28,7 +28,7 @@ pub struct ShellReuseResult {
 pub fn load_template_package(root_dir: &Path) -> Result<TemplatePackage, TemplateError> {
     let manifest_path = ensure_safe_subpath(root_dir, "template.toml")?;
     let raw_toml = fs::read_to_string(&manifest_path)?;
-    let manifest: TemplateManifest = toml::from_str(&raw_toml)?;
+    let manifest: TemplateManifest = toml::from_str(dw_model::strip_utf8_bom(&raw_toml))?;
     validate_manifest(&manifest)?;
 
     let shell_rel = manifest.shell_path.as_deref().unwrap_or("shell.docx");

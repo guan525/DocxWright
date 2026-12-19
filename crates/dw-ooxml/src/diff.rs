@@ -3,7 +3,7 @@ use crate::{
     build_root_rels, build_styles_xml, write_empty_val, write_part, write_sect_pr, ActiveSection,
     OoxmlError,
 };
-use dw_model::{Block, BlockKind, Document, ResolvedStyles};
+use dw_model::{Block, BlockKind, Document, InlineNode, ResolvedStyles, TableBlock, TableRow};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use similar::{ChangeTag, TextDiff};
@@ -41,12 +41,18 @@ pub struct TrackChangesReport {
 }
 
 #[derive(Debug, Clone)]
+enum FlatPayload {
+    Text(String),
+    Table(Box<TableBlock>),
+}
+
+#[derive(Debug, Clone)]
 struct FlatBlock {
     key: String,
     has_label: bool,
     para_id: String,
     style_id: String,
-    text: String,
+    payload: FlatPayload,
 }
 
 /// Generates a native Word `.docx` containing `<w:ins>` / `<w:del>` tracked changes
@@ -125,37 +131,88 @@ pub fn compile_track_changes_diff(
             Some(bi) => {
                 used_base[bi] = true;
                 let base = &base_blocks[bi];
-                if base.text == curr.text {
-                    write_diff_para_start(
-                        &mut writer,
-                        &curr.para_id,
-                        &curr.style_id,
-                        opts.embed_anchors,
-                    )?;
-                    write_plain_run(&mut writer, &curr.text)?;
-                    writer.write_event(Event::End(BytesEnd::new("w:p")))?;
-                } else {
-                    modified_blocks += 1;
-                    write_diff_para_start(
-                        &mut writer,
-                        &curr.para_id,
-                        &curr.style_id,
-                        opts.embed_anchors,
-                    )?;
-                    write_token_diff_runs(&mut writer, &base.text, &curr.text, opts, &mut rev_id)?;
-                    writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+                match (&base.payload, &curr.payload) {
+                    (FlatPayload::Text(base_text), FlatPayload::Text(curr_text)) => {
+                        if base_text == curr_text {
+                            write_diff_para_start(
+                                &mut writer,
+                                &curr.para_id,
+                                &curr.style_id,
+                                opts.embed_anchors,
+                            )?;
+                            write_plain_run(&mut writer, curr_text)?;
+                            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+                        } else {
+                            modified_blocks += 1;
+                            write_diff_para_start(
+                                &mut writer,
+                                &curr.para_id,
+                                &curr.style_id,
+                                opts.embed_anchors,
+                            )?;
+                            write_token_diff_runs(
+                                &mut writer,
+                                base_text,
+                                curr_text,
+                                opts,
+                                &mut rev_id,
+                            )?;
+                            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+                        }
+                    }
+                    (FlatPayload::Table(base_tbl), FlatPayload::Table(curr_tbl)) => {
+                        let rev_before = rev_id;
+                        write_table_diff(
+                            &mut writer,
+                            base_tbl,
+                            curr_tbl,
+                            &curr.para_id,
+                            styles,
+                            opts,
+                            &mut rev_id,
+                        )?;
+                        if rev_id > rev_before {
+                            modified_blocks += 1;
+                        }
+                    }
+                    (base_p, curr_p) => {
+                        // Type changed (e.g. paragraph <-> table): emit deletion then insertion.
+                        modified_blocks += 1;
+                        emit_unmatched_block(
+                            &mut writer,
+                            &base.para_id,
+                            &base.style_id,
+                            base_p,
+                            styles,
+                            opts,
+                            &mut rev_id,
+                            true,
+                        )?;
+                        emit_unmatched_block(
+                            &mut writer,
+                            &curr.para_id,
+                            &curr.style_id,
+                            curr_p,
+                            styles,
+                            opts,
+                            &mut rev_id,
+                            false,
+                        )?;
+                    }
                 }
             }
             None => {
                 inserted_blocks += 1;
-                write_diff_para_start(
+                emit_unmatched_block(
                     &mut writer,
                     &curr.para_id,
                     &curr.style_id,
-                    opts.embed_anchors,
+                    &curr.payload,
+                    styles,
+                    opts,
+                    &mut rev_id,
+                    false,
                 )?;
-                write_ins_run(&mut writer, &curr.text, opts, &mut rev_id)?;
-                writer.write_event(Event::End(BytesEnd::new("w:p")))?;
             }
         }
     }
@@ -164,14 +221,16 @@ pub fn compile_track_changes_diff(
     for (bi, base) in base_blocks.iter().enumerate() {
         if !used_base[bi] {
             deleted_blocks += 1;
-            write_diff_para_start(
+            emit_unmatched_block(
                 &mut writer,
                 &base.para_id,
                 &base.style_id,
-                opts.embed_anchors,
+                &base.payload,
+                styles,
+                opts,
+                &mut rev_id,
+                true,
             )?;
-            write_del_run(&mut writer, &base.text, opts, &mut rev_id)?;
-            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
         }
     }
 
@@ -264,17 +323,15 @@ fn flatten_slice(blocks: &[Block], out: &mut Vec<FlatBlock>) {
             flatten_slice(children, out);
             continue;
         }
-        let text = match &block.kind {
-            BlockKind::DisplayMath(m) => m.latex.clone(),
-            BlockKind::Figure(f) => format!("[Figure: {}] {}", f.path, f.alt),
-            BlockKind::Table(t) => {
-                format!("[Table: {} rows]", t.header_rows.len() + t.body_rows.len())
-            }
+        let payload = match &block.kind {
+            BlockKind::DisplayMath(m) => FlatPayload::Text(m.latex.clone()),
+            BlockKind::Figure(f) => FlatPayload::Text(format!("[Figure: {}] {}", f.path, f.alt)),
+            BlockKind::Table(t) => FlatPayload::Table(Box::new((**t).clone())),
             BlockKind::FootnoteDefinitions(_)
             | BlockKind::SectionBreak(_)
             | BlockKind::TocPlaceholder { .. }
             | BlockKind::BibliographyPlaceholder { .. } => continue,
-            _ => block.plain_text(),
+            _ => FlatPayload::Text(block.plain_text()),
         };
         let has_label = block.label.is_some();
         let key = block.label.clone().unwrap_or_else(|| block.para_id.clone());
@@ -283,9 +340,271 @@ fn flatten_slice(blocks: &[Block], out: &mut Vec<FlatBlock>) {
             has_label,
             para_id: block.para_id.clone(),
             style_id: block.role.style_id().to_string(),
-            text,
+            payload,
         });
     }
+}
+
+fn inlines_plain_text(inlines: &[InlineNode]) -> String {
+    let mut out = String::new();
+    for node in inlines {
+        match node {
+            InlineNode::Text(r) => out.push_str(&r.text),
+            InlineNode::InlineMath(m) => {
+                out.push('$');
+                out.push_str(&m.latex);
+                out.push('$');
+            }
+            InlineNode::CrossRef(r) => {
+                out.push('@');
+                out.push_str(&r.target_label);
+            }
+            InlineNode::Citation(g) => {
+                out.push('[');
+                for (i, item) in g.items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str("; ");
+                    }
+                    out.push('@');
+                    out.push_str(&item.key);
+                }
+                out.push(']');
+            }
+            InlineNode::LineBreak => out.push('\n'),
+            InlineNode::FootnoteRef(f) => {
+                out.push_str("[^");
+                out.push_str(&f.id);
+                out.push(']');
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_unmatched_block(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    para_id: &str,
+    style_id: &str,
+    payload: &FlatPayload,
+    styles: &ResolvedStyles,
+    opts: &TrackChangesOptions,
+    rev_id: &mut usize,
+    is_delete: bool,
+) -> Result<(), OoxmlError> {
+    match payload {
+        FlatPayload::Text(text) => {
+            write_diff_para_start(writer, para_id, style_id, opts.embed_anchors)?;
+            if is_delete {
+                write_del_run(writer, text, opts, rev_id)?;
+            } else {
+                write_ins_run(writer, text, opts, rev_id)?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+        }
+        FlatPayload::Table(tbl) => {
+            let empty = TableBlock::default();
+            if is_delete {
+                write_table_diff(writer, tbl, &empty, para_id, styles, opts, rev_id)?;
+            } else {
+                write_table_diff(writer, &empty, tbl, para_id, styles, opts, rev_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn table_all_rows(tbl: &TableBlock) -> Vec<(&TableRow, bool)> {
+    let mut rows = Vec::with_capacity(tbl.header_rows.len() + tbl.body_rows.len());
+    for r in &tbl.header_rows {
+        rows.push((r, true));
+    }
+    for r in &tbl.body_rows {
+        rows.push((r, false));
+    }
+    rows
+}
+
+fn table_col_count(base: &TableBlock, curr: &TableBlock) -> usize {
+    let max_in = |t: &TableBlock| {
+        t.header_rows
+            .iter()
+            .chain(t.body_rows.iter())
+            .map(|r| r.cells.len())
+            .max()
+            .unwrap_or(0)
+            .max(t.columns.len())
+    };
+    max_in(base).max(max_in(curr)).max(1)
+}
+
+fn write_zero_indent_diff(writer: &mut Writer<Cursor<Vec<u8>>>) -> Result<(), OoxmlError> {
+    let mut ind = BytesStart::new("w:ind");
+    ind.push_attribute(("w:left", "0"));
+    ind.push_attribute(("w:right", "0"));
+    ind.push_attribute(("w:firstLine", "0"));
+    ind.push_attribute(("w:firstLineChars", "0"));
+    writer.write_event(Event::Empty(ind))?;
+    Ok(())
+}
+
+fn write_diff_table_border(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    tag: &str,
+    val: &str,
+    sz: Option<&str>,
+) -> Result<(), OoxmlError> {
+    let mut el = BytesStart::new(tag);
+    el.push_attribute(("w:val", val));
+    if let Some(s) = sz {
+        el.push_attribute(("w:sz", s));
+        el.push_attribute(("w:space", "0"));
+        el.push_attribute(("w:color", "000000"));
+    }
+    writer.write_event(Event::Empty(el))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_table_diff(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    base: &TableBlock,
+    curr: &TableBlock,
+    para_id: &str,
+    styles: &ResolvedStyles,
+    opts: &TrackChangesOptions,
+    rev_id: &mut usize,
+) -> Result<(), OoxmlError> {
+    // Emit caption diff if either table carries a caption.
+    let base_cap = base
+        .caption
+        .as_deref()
+        .map(inlines_plain_text)
+        .unwrap_or_default();
+    let curr_cap = curr
+        .caption
+        .as_deref()
+        .map(inlines_plain_text)
+        .unwrap_or_default();
+    if !base_cap.is_empty() || !curr_cap.is_empty() {
+        write_diff_para_start(writer, para_id, "CaptionTable", opts.embed_anchors)?;
+        if base_cap == curr_cap {
+            write_plain_run(writer, &curr_cap)?;
+        } else {
+            write_token_diff_runs(writer, &base_cap, &curr_cap, opts, rev_id)?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+    }
+
+    let base_rows = table_all_rows(base);
+    let curr_rows = table_all_rows(curr);
+    let row_count = base_rows.len().max(curr_rows.len());
+    if row_count == 0 {
+        return Ok(());
+    }
+    let col_count = table_col_count(base, curr);
+    let (pw, _ph) = styles.page.paper_size.dimensions_twips();
+    let printable = pw
+        .saturating_sub(styles.page.margins.left.twips.max(0) as u32)
+        .saturating_sub(styles.page.margins.right.twips.max(0) as u32)
+        .max(2400);
+    let col_w = (printable / col_count as u32).max(400);
+    let total_w = col_w * col_count as u32;
+
+    writer.write_event(Event::Start(BytesStart::new("w:tbl")))?;
+    writer.write_event(Event::Start(BytesStart::new("w:tblPr")))?;
+    let mut tbl_w = BytesStart::new("w:tblW");
+    tbl_w.push_attribute(("w:w", total_w.to_string().as_str()));
+    tbl_w.push_attribute(("w:type", "dxa"));
+    writer.write_event(Event::Empty(tbl_w))?;
+    write_empty_val(writer, "w:jc", "center")?;
+    writer.write_event(Event::Start(BytesStart::new("w:tblBorders")))?;
+    write_diff_table_border(writer, "w:top", "single", Some("12"))?;
+    write_diff_table_border(writer, "w:left", "none", None)?;
+    write_diff_table_border(writer, "w:bottom", "single", Some("12"))?;
+    write_diff_table_border(writer, "w:right", "none", None)?;
+    write_diff_table_border(writer, "w:insideH", "single", Some("4"))?;
+    write_diff_table_border(writer, "w:insideV", "none", None)?;
+    writer.write_event(Event::End(BytesEnd::new("w:tblBorders")))?;
+    let mut layout = BytesStart::new("w:tblLayout");
+    layout.push_attribute(("w:type", "fixed"));
+    writer.write_event(Event::Empty(layout))?;
+    writer.write_event(Event::End(BytesEnd::new("w:tblPr")))?;
+
+    writer.write_event(Event::Start(BytesStart::new("w:tblGrid")))?;
+    for _ in 0..col_count {
+        let mut gc = BytesStart::new("w:gridCol");
+        gc.push_attribute(("w:w", col_w.to_string().as_str()));
+        writer.write_event(Event::Empty(gc))?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("w:tblGrid")))?;
+
+    for r_idx in 0..row_count {
+        let b_row = base_rows.get(r_idx).copied();
+        let c_row = curr_rows.get(r_idx).copied();
+        let is_header = c_row
+            .map(|(_, h)| h)
+            .or_else(|| b_row.map(|(_, h)| h))
+            .unwrap_or(false);
+
+        writer.write_event(Event::Start(BytesStart::new("w:tr")))?;
+        writer.write_event(Event::Start(BytesStart::new("w:trPr")))?;
+        writer.write_event(Event::Empty(BytesStart::new("w:cantSplit")))?;
+        if is_header {
+            writer.write_event(Event::Empty(BytesStart::new("w:tblHeader")))?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("w:trPr")))?;
+
+        for c_idx in 0..col_count {
+            let b_text = b_row
+                .and_then(|(row, _)| row.cells.get(c_idx))
+                .map(|c| inlines_plain_text(&c.inlines));
+            let c_text = c_row
+                .and_then(|(row, _)| row.cells.get(c_idx))
+                .map(|c| inlines_plain_text(&c.inlines));
+
+            writer.write_event(Event::Start(BytesStart::new("w:tc")))?;
+            writer.write_event(Event::Start(BytesStart::new("w:tcPr")))?;
+            let mut tc_w = BytesStart::new("w:tcW");
+            tc_w.push_attribute(("w:w", col_w.to_string().as_str()));
+            tc_w.push_attribute(("w:type", "dxa"));
+            writer.write_event(Event::Empty(tc_w))?;
+            if is_header {
+                writer.write_event(Event::Start(BytesStart::new("w:tcBorders")))?;
+                write_diff_table_border(writer, "w:bottom", "single", Some("6"))?;
+                writer.write_event(Event::End(BytesEnd::new("w:tcBorders")))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("w:tcPr")))?;
+
+            writer.write_event(Event::Start(BytesStart::new("w:p")))?;
+            writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+            write_zero_indent_diff(writer)?;
+            writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+
+            match (b_text.as_deref(), c_text.as_deref()) {
+                (Some(old), Some(new)) if old == new => {
+                    write_plain_run(writer, new)?;
+                }
+                (Some(old), Some(new)) => {
+                    write_token_diff_runs(writer, old, new, opts, rev_id)?;
+                }
+                (None, Some(new)) if !new.is_empty() => {
+                    write_ins_run(writer, new, opts, rev_id)?;
+                }
+                (Some(old), None) if !old.is_empty() => {
+                    write_del_run(writer, old, opts, rev_id)?;
+                }
+                _ => {}
+            }
+
+            writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+            writer.write_event(Event::End(BytesEnd::new("w:tc")))?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("w:tr")))?;
+    }
+
+    writer.write_event(Event::End(BytesEnd::new("w:tbl")))?;
+    Ok(())
 }
 
 fn write_diff_para_start(
@@ -506,5 +825,143 @@ mod tests {
             .read_to_string(&mut settings_xml)
             .unwrap();
         assert!(settings_xml.contains("<w:trackRevisions/>"));
+    }
+
+    #[test]
+    fn table_cell_numeric_edit_produces_cell_level_track_changes() {
+        use dw_model::{TableCell, TableColumnSpec, TableStyleKind, TableVerticalAlign};
+
+        let make_table_doc = |score: &str, include_extra_row: bool| {
+            let mut body_rows = vec![TableRow {
+                is_header: false,
+                cant_split: true,
+                cells: vec![
+                    TableCell {
+                        col_span: 1,
+                        row_span: 1,
+                        align: None,
+                        valign: TableVerticalAlign::Center,
+                        bold: false,
+                        underline: false,
+                        shading: None,
+                        inlines: vec![InlineNode::plain("Ours")],
+                        span: SourceSpan::new("01.md", 5, 1),
+                    },
+                    TableCell {
+                        col_span: 1,
+                        row_span: 1,
+                        align: None,
+                        valign: TableVerticalAlign::Center,
+                        bold: false,
+                        underline: false,
+                        shading: None,
+                        inlines: vec![InlineNode::plain(score)],
+                        span: SourceSpan::new("01.md", 5, 10),
+                    },
+                ],
+            }];
+            if include_extra_row {
+                body_rows.push(TableRow {
+                    is_header: false,
+                    cant_split: true,
+                    cells: vec![
+                        TableCell {
+                            col_span: 1,
+                            row_span: 1,
+                            align: None,
+                            valign: TableVerticalAlign::Center,
+                            bold: false,
+                            underline: false,
+                            shading: None,
+                            inlines: vec![InlineNode::plain("Ablation")],
+                            span: SourceSpan::new("01.md", 6, 1),
+                        },
+                        TableCell {
+                            col_span: 1,
+                            row_span: 1,
+                            align: None,
+                            valign: TableVerticalAlign::Center,
+                            bold: false,
+                            underline: false,
+                            shading: None,
+                            inlines: vec![InlineNode::plain("77.0")],
+                            span: SourceSpan::new("01.md", 6, 10),
+                        },
+                    ],
+                });
+            }
+            Document {
+                title: "Table Diff".to_string(),
+                language: "zh-CN".to_string(),
+                blocks: vec![Block {
+                    id: "tbl:main".to_string(),
+                    para_id: deterministic_para_id("tbl:main", 0),
+                    role: SemanticRole::Body,
+                    kind: BlockKind::Table(Box::new(TableBlock {
+                        label: Some("tbl:main".to_string()),
+                        caption: Some(vec![InlineNode::plain("消融实验")]),
+                        style: TableStyleKind::ThreeLine,
+                        columns: vec![TableColumnSpec::default(), TableColumnSpec::default()],
+                        header_rows: vec![TableRow {
+                            is_header: true,
+                            cant_split: true,
+                            cells: vec![
+                                TableCell {
+                                    col_span: 1,
+                                    row_span: 1,
+                                    align: None,
+                                    valign: TableVerticalAlign::Center,
+                                    bold: true,
+                                    underline: false,
+                                    shading: None,
+                                    inlines: vec![InlineNode::plain("方法")],
+                                    span: SourceSpan::new("01.md", 3, 1),
+                                },
+                                TableCell {
+                                    col_span: 1,
+                                    row_span: 1,
+                                    align: None,
+                                    valign: TableVerticalAlign::Center,
+                                    bold: true,
+                                    underline: false,
+                                    shading: None,
+                                    inlines: vec![InlineNode::plain("Top-1")],
+                                    span: SourceSpan::new("01.md", 3, 8),
+                                },
+                            ],
+                        }],
+                        body_rows,
+                        ..TableBlock::default()
+                    })),
+                    label: Some("tbl:main".to_string()),
+                    inlines: Vec::new(),
+                    span: SourceSpan::new("01.md", 1, 1),
+                }],
+                ..Document::default()
+            }
+        };
+
+        let base = make_table_doc("79.4", false);
+        let curr = make_table_doc("81.2", true);
+        let styles = ResolvedStyles::defaults_with_fonts(&FontConfig::default());
+        let report =
+            compile_track_changes_diff(&base, &curr, &styles, &TrackChangesOptions::default())
+                .expect("table diff ok");
+        assert!(validate_docx_bytes(&report.bytes).is_ok());
+        assert_eq!(report.modified_blocks, 1);
+        assert!(report.total_revisions >= 4);
+
+        let mut zip = ZipArchive::new(Cursor::new(&report.bytes)).unwrap();
+        let mut doc_xml = String::new();
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc_xml)
+            .unwrap();
+        assert!(doc_xml.contains("<w:tbl>"));
+        assert!(doc_xml.contains("<w:delText xml:space=\"preserve\">79.4</w:delText>"));
+        assert!(doc_xml.contains("<w:t xml:space=\"preserve\">81.2</w:t>"));
+        assert!(doc_xml.contains("Ablation"));
+        assert!(doc_xml.contains("77.0"));
+        assert!(doc_xml.contains(r#"w:firstLineChars="0""#));
     }
 }

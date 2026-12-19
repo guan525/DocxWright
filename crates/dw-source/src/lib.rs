@@ -42,7 +42,7 @@ pub struct ParsedMarkdown {
 pub fn load_project_config(project_dir: &Path) -> Result<ProjectConfig, Vec<Diagnostic>> {
     let config_path = project_dir.join("docxwright.toml");
     let display_path = config_path.display().to_string();
-    let content = fs::read_to_string(&config_path).map_err(|err| {
+    let raw_content = fs::read_to_string(&config_path).map_err(|err| {
         vec![Diagnostic::error(
             "E0001",
             &SourceSpan::new(&display_path, 1, 1),
@@ -51,16 +51,17 @@ pub fn load_project_config(project_dir: &Path) -> Result<ProjectConfig, Vec<Diag
             "请确认项目根目录存在 docxwright.toml，或先运行 `docxwright init`。",
         )]
     })?;
+    let content = dw_model::strip_utf8_bom(&raw_content);
 
-    toml::from_str::<ProjectConfig>(&content).map_err(|err| {
+    toml::from_str::<ProjectConfig>(content).map_err(|err| {
         let (line, col) = err
             .span()
-            .map(|r| byte_offset_to_line_col(&content, r.start))
+            .map(|r| byte_offset_to_line_col(content, r.start))
             .unwrap_or((1, 1));
         vec![Diagnostic::error(
             "E0002",
             &SourceSpan::new(&display_path, line, col),
-            line_snippet(&content, line),
+            line_snippet(content, line),
             format!("docxwright.toml 解析失败: {}", err.message()),
             "请检查 TOML 键名、引号和缩进格式。",
         )]
@@ -108,7 +109,7 @@ pub fn load_project_document(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        let content = match fs::read_to_string(&path) {
+        let raw_content = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) => {
                 all_diagnostics.push(Diagnostic::error(
@@ -121,8 +122,9 @@ pub fn load_project_document(
                 continue;
             }
         };
+        let content = dw_model::strip_utf8_bom(&raw_content);
 
-        match parse_markdown_document(&rel, &content, next_index) {
+        match parse_markdown_document(&rel, content, next_index) {
             Ok(parsed) => {
                 for block in parsed.blocks {
                     let mut dup_found = false;
@@ -236,6 +238,7 @@ pub fn parse_markdown_document(
     input: &str,
     start_index: usize,
 ) -> Result<ParsedMarkdown, Vec<Diagnostic>> {
+    let input = dw_model::strip_utf8_bom(input);
     let segments = segment_semantic_slots(file, input)?;
     let mut blocks = Vec::new();
     let mut footnotes: Vec<FootnoteDef> = Vec::new();
@@ -1732,5 +1735,41 @@ rows:
             .inlines
             .iter()
             .any(|n| matches!(n, InlineNode::Text(t) if t.text == "、表")));
+    }
+
+    #[test]
+    fn utf8_bom_on_line_one_abstract_and_config_parses_cleanly() {
+        let bom_md = "\u{FEFF}::: abstract {lang=zh}\n这是带 UTF-8 BOM 首行的摘要。\n:::\n\n# 1 引言\n\n正文内容。\n";
+        let blocks = parse_markdown("01.md", bom_md, 0).expect("BOM markdown must parse");
+        assert!(matches!(
+            &blocks[0].kind,
+            BlockKind::Slot {
+                slot_kind: dw_model::SpecialSlotKind::Abstract,
+                ..
+            }
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "dw_bom_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ms = tmp.join("manuscript");
+        fs::create_dir_all(&ms).unwrap();
+        fs::write(
+            tmp.join("docxwright.toml"),
+            "\u{FEFF}[project]\ntitle = \"BOM Test\"\nlanguage = \"zh-CN\"\nmanuscript_dir = \"manuscript\"\n",
+        )
+        .unwrap();
+        fs::write(ms.join("01.md"), bom_md).unwrap();
+
+        let cfg = load_project_config(&tmp).expect("BOM config must parse");
+        let doc = load_project_document(&tmp, &cfg).expect("BOM manuscript must parse");
+        assert_eq!(cfg.project.title, "BOM Test");
+        assert!(doc.blocks.len() >= 2);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -587,7 +587,10 @@ fn tex2word_math_converter_academic_benchmark_and_display_table() {
     validate_docx_bytes(&report.bytes).expect("valid docx");
     let xml = read_zip_text(&report.bytes, "word/document.xml");
     assert!(xml.contains("<m:oMath>"));
-    assert!(xml.contains("<m:oMathPara>"));
+    assert!(
+        !xml.contains("<m:oMathPara>"),
+        "numbered display equation inside table cell must unwrap <m:oMathPara>"
+    );
     assert!(xml.contains("SEQ Equation"));
     assert!(xml.contains("dw_eq_loss"));
     assert!(xml.contains("REF dw_eq_loss \\h"));
@@ -1156,4 +1159,201 @@ fn footnote_each_section_symbol_and_author_year_and_no_inline_locale_csl() {
     let x_nl = read_zip_text(&rep_nl.bytes, "word/document.xml");
     assert!(x_nl.contains("et al."), "missing et al.: {x_nl}");
     assert!(x_nl.contains("等."), "missing 等.: {x_nl}");
+}
+
+#[test]
+fn v051_regression_math_table_indent_bookmark_scope_and_ack_spacing() {
+    let doc = Document {
+        title: "v0.5.1 Regressions".to_string(),
+        language: "zh-CN".to_string(),
+        blocks: vec![
+            Block {
+                id: "sec:1".to_string(),
+                para_id: deterministic_para_id("sec:1", 0),
+                role: SemanticRole::Heading1,
+                kind: BlockKind::Heading { level: 1 },
+                label: Some("sec:1".to_string()),
+                inlines: vec![InlineNode::plain("引言")],
+                span: span(1),
+            },
+            Block {
+                id: "eq:loss".to_string(),
+                para_id: deterministic_para_id("eq:loss", 1),
+                role: SemanticRole::Body,
+                kind: BlockKind::DisplayMath(DisplayMathBlock {
+                    label: Some("eq:loss".to_string()),
+                    latex: r"\mathcal{L} = \frac{1}{N} \sum_{i=1}^{N} y_i".to_string(),
+                    numbered: true,
+                    custom_number: None,
+                    fallback_policy: MathFallbackPolicy::StrictError,
+                }),
+                label: Some("eq:loss".to_string()),
+                inlines: Vec::new(),
+                span: span(2),
+            },
+            Block {
+                id: "tbl:main".to_string(),
+                para_id: deterministic_para_id("tbl:main", 2),
+                role: SemanticRole::Body,
+                kind: BlockKind::Table(Box::new(TableBlock {
+                    label: Some("tbl:main".to_string()),
+                    caption: Some(vec![InlineNode::plain("各模块消融实验结果（%）")]),
+                    style: TableStyleKind::ThreeLine,
+                    columns: vec![TableColumnSpec::default(), TableColumnSpec::default()],
+                    header_rows: vec![TableRow {
+                        is_header: true,
+                        cant_split: true,
+                        cells: vec![
+                            TableCell {
+                                col_span: 1,
+                                row_span: 1,
+                                align: None,
+                                valign: TableVerticalAlign::Center,
+                                bold: true,
+                                underline: false,
+                                shading: None,
+                                inlines: vec![InlineNode::plain("模型")],
+                                span: span(3),
+                            },
+                            TableCell {
+                                col_span: 1,
+                                row_span: 1,
+                                align: None,
+                                valign: TableVerticalAlign::Center,
+                                bold: true,
+                                underline: false,
+                                shading: None,
+                                inlines: vec![InlineNode::plain("准确率")],
+                                span: span(3),
+                            },
+                        ],
+                    }],
+                    body_rows: vec![TableRow {
+                        is_header: false,
+                        cant_split: true,
+                        cells: vec![
+                            TableCell {
+                                col_span: 1,
+                                row_span: 1,
+                                align: None,
+                                valign: TableVerticalAlign::Center,
+                                bold: false,
+                                underline: false,
+                                shading: None,
+                                inlines: vec![InlineNode::plain("Ours")],
+                                span: span(4),
+                            },
+                            TableCell {
+                                col_span: 1,
+                                row_span: 1,
+                                align: None,
+                                valign: TableVerticalAlign::Center,
+                                bold: false,
+                                underline: false,
+                                shading: None,
+                                inlines: vec![InlineNode::plain("79.4")],
+                                span: span(4),
+                            },
+                        ],
+                    }],
+                    ..TableBlock::default()
+                })),
+                label: Some("tbl:main".to_string()),
+                inlines: Vec::new(),
+                span: span(3),
+            },
+            Block {
+                id: "fig:acc".to_string(),
+                para_id: deterministic_para_id("fig:acc", 3),
+                role: SemanticRole::Body,
+                kind: BlockKind::Figure(FigureBlock {
+                    label: Some("fig:acc".to_string()),
+                    path: "assets/fig.png".to_string(),
+                    alt: "acc".to_string(),
+                    caption: Some(vec![InlineNode::plain("训练收敛曲线图")]),
+                    caption_position: None,
+                    width_bp: Some(5000),
+                    width: None,
+                    height: None,
+                    max_height: None,
+                    min_dpi: Some(150),
+                    keep_aspect_ratio: true,
+                    alignment: TextAlignment::Center,
+                }),
+                label: Some("fig:acc".to_string()),
+                inlines: Vec::new(),
+                span: span(5),
+            },
+        ],
+        ..Document::default()
+    };
+
+    let dir = temp_project_dir("v051");
+    fs::write(
+        dir.join("assets/fig.png"),
+        synth_png_with_dpi(600, 300, 150),
+    )
+    .unwrap();
+    let ctx = CompileContext {
+        project_dir: Some(dir.clone()),
+        ..CompileContext::default()
+    };
+    let styles = ResolvedStyles::defaults_with_fonts(&FontConfig::default());
+    let rep = compile_to_docx_bytes_with_context(&doc, &styles, &ctx).expect("compile");
+    let _ = fs::remove_dir_all(&dir);
+    validate_docx_bytes(&rep.bytes).expect("valid docx");
+
+    let doc_xml = read_zip_text(&rep.bytes, "word/document.xml");
+    // 1. Numbered display equation inside layout table must NOT nest `<m:oMathPara>`.
+    assert!(doc_xml.contains("<m:oMath>"));
+    assert!(
+        !doc_xml.contains("<m:oMathPara>"),
+        "numbered table-cell equation should unwrap m:oMathPara"
+    );
+    // 2. Zero-indent attributes explicitly emitted on table & equation cell paragraphs.
+    assert!(doc_xml.contains(r#"w:firstLine="0" w:firstLineChars="0""#));
+    assert!(doc_xml.contains(r#"<w:tblCellMar><w:top w:w="0""#));
+    // 3. Bookmark ends BEFORE caption text for both table and figure captions.
+    let tbl_bm_start = doc_xml.find(r#"w:name="dw_tbl_main""#).expect("tbl bm");
+    let tbl_bm_end = doc_xml[tbl_bm_start..]
+        .find("<w:bookmarkEnd")
+        .expect("tbl bm end")
+        + tbl_bm_start;
+    let tbl_cap_pos = doc_xml
+        .find("各模块消融实验结果（%）")
+        .expect("tbl caption text");
+    assert!(
+        tbl_bm_end < tbl_cap_pos,
+        "table bookmarkEnd must precede caption text"
+    );
+
+    let fig_bm_start = doc_xml.find(r#"w:name="dw_fig_acc""#).expect("fig bm");
+    let fig_bm_end = doc_xml[fig_bm_start..]
+        .find("<w:bookmarkEnd")
+        .expect("fig bm end")
+        + fig_bm_start;
+    let fig_cap_pos = doc_xml.find("训练收敛曲线图").expect("fig caption text");
+    assert!(
+        fig_bm_end < fig_cap_pos,
+        "figure bookmarkEnd must precede caption text"
+    );
+
+    // 4. Styles emit `w:firstLineChars="0"` for non-indented roles and space_before for Acknowledgments.
+    let styles_xml = read_zip_text(&rep.bytes, "word/styles.xml");
+    let ack_pos = styles_xml
+        .find(r#"w:styleId="Acknowledgments""#)
+        .expect("ack style");
+    let ack_slice = &styles_xml[ack_pos..ack_pos + 500.min(styles_xml.len() - ack_pos)];
+    assert!(
+        ack_slice.contains(r#"w:before="240""#),
+        "Acknowledgments must have 12pt space_before: {ack_slice}"
+    );
+    let h1_pos = styles_xml
+        .find(r#"w:styleId="Heading1""#)
+        .expect("h1 style");
+    let h1_slice = &styles_xml[h1_pos..h1_pos + 500.min(styles_xml.len() - h1_pos)];
+    assert!(
+        h1_slice.contains(r#"w:firstLineChars="0""#),
+        "Heading1 must clear firstLineChars: {h1_slice}"
+    );
 }

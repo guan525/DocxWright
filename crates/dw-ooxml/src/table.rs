@@ -518,6 +518,7 @@ where
                     sp.push_attribute(("w:line", "240"));
                     sp.push_attribute(("w:lineRule", "auto"));
                     writer.write_event(Event::Empty(sp))?;
+                    write_zero_indent(writer)?;
                     let mut jc = BytesStart::new("w:jc");
                     jc.push_attribute(("w:val", cell_align.as_ooxml()));
                     writer.write_event(Event::Empty(jc))?;
@@ -593,6 +594,7 @@ where
                     // Merged continuation cells MUST contain at least one empty paragraph.
                     writer.write_event(Event::Start(BytesStart::new("w:p")))?;
                     writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+                    write_zero_indent(writer)?;
                     let mut jc = BytesStart::new("w:jc");
                     jc.push_attribute(("w:val", cell_align.as_ooxml()));
                     writer.write_event(Event::Empty(jc))?;
@@ -628,6 +630,7 @@ where
         let mut pstyle = BytesStart::new("w:pStyle");
         pstyle.push_attribute(("w:val", SemanticRole::Footnote.style_id()));
         writer.write_event(Event::Empty(pstyle))?;
+        write_zero_indent(writer)?;
         writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
         render_inlines(writer, note_inlines, None, false, false)?;
         writer.write_event(Event::End(BytesEnd::new("w:p")))?;
@@ -701,6 +704,12 @@ where
 
     write_seq_field(writer, "Table", &seq_num.to_string())?;
 
+    // Close bookmark immediately after prefix + number so REF fields insert only e.g. `表 1`
+    // rather than pulling the entire caption text into body prose.
+    if let Some((id, _)) = bm_id {
+        write_bookmark_end(writer, id)?;
+    }
+
     if !caption_inlines.is_empty() {
         writer.write_event(Event::Start(BytesStart::new("w:r")))?;
         let mut t = BytesStart::new("w:t");
@@ -711,11 +720,17 @@ where
         writer.write_event(Event::End(BytesEnd::new("w:r")))?;
         render_inlines(writer, caption_inlines, None, false, false)?;
     }
-
-    if let Some((id, _)) = bm_id {
-        write_bookmark_end(writer, id)?;
-    }
     writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+    Ok(())
+}
+
+fn write_zero_indent(writer: &mut Writer<Cursor<Vec<u8>>>) -> Result<(), OoxmlError> {
+    let mut ind = BytesStart::new("w:ind");
+    ind.push_attribute(("w:left", "0"));
+    ind.push_attribute(("w:right", "0"));
+    ind.push_attribute(("w:firstLine", "0"));
+    ind.push_attribute(("w:firstLineChars", "0"));
+    writer.write_event(Event::Empty(ind))?;
     Ok(())
 }
 

@@ -997,15 +997,17 @@ impl ResolvedStyles {
         highlights.space_after = LengthValue::from_twips(60);
         roles.insert(SemanticRole::Highlights, highlights);
 
-        roles.insert(
-            SemanticRole::Credit,
-            base_body(body_size.saturating_sub(2).max(18)),
-        );
-        roles.insert(SemanticRole::Acknowledgments, base_body(body_size));
-        roles.insert(
-            SemanticRole::Biographies,
-            base_body(body_size.saturating_sub(4).max(16)),
-        );
+        let mut credit = base_body(body_size.saturating_sub(2).max(18));
+        credit.space_before = LengthValue::from_twips(240);
+        roles.insert(SemanticRole::Credit, credit);
+
+        let mut acknowledgments = base_body(body_size);
+        acknowledgments.space_before = LengthValue::from_twips(240);
+        roles.insert(SemanticRole::Acknowledgments, acknowledgments);
+
+        let mut biographies = base_body(body_size.saturating_sub(4).max(16));
+        biographies.space_before = LengthValue::from_twips(240);
+        roles.insert(SemanticRole::Biographies, biographies);
 
         let mut quote = base_body(body_size.saturating_sub(2).max(18));
         quote.first_line_indent = IndentValue::Length(LengthValue::from_twips(0));

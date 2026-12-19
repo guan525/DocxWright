@@ -173,6 +173,45 @@ pub fn write_omml_raw(
     Ok(())
 }
 
+/// Strips an outer `<m:oMathPara>...</m:oMathPara>` wrapper (preserving inner `<m:oMath>`)
+/// so display-style equations (`undOvr` limits, full fractions) sit cleanly inside `<w:p>`
+/// in borderless layout table cells without baseline/indent quirks in Microsoft Word.
+fn unwrap_omath_para(omml_xml: &str) -> &str {
+    let trimmed = omml_xml.trim();
+    if let Some(after_open) = trimmed.strip_prefix("<m:oMathPara>") {
+        if let Some(inner) = after_open.strip_suffix("</m:oMathPara>") {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+fn write_eq_para_ppr(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    align: &str,
+    space_before: &str,
+    space_after: &str,
+) -> Result<(), OoxmlError> {
+    writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+    let mut sp = BytesStart::new("w:spacing");
+    sp.push_attribute(("w:before", space_before));
+    sp.push_attribute(("w:after", space_after));
+    sp.push_attribute(("w:line", "240"));
+    sp.push_attribute(("w:lineRule", "auto"));
+    writer.write_event(Event::Empty(sp))?;
+    let mut ind = BytesStart::new("w:ind");
+    ind.push_attribute(("w:left", "0"));
+    ind.push_attribute(("w:right", "0"));
+    ind.push_attribute(("w:firstLine", "0"));
+    ind.push_attribute(("w:firstLineChars", "0"));
+    writer.write_event(Event::Empty(ind))?;
+    let mut jc = BytesStart::new("w:jc");
+    jc.push_attribute(("w:val", align));
+    writer.write_event(Event::Empty(jc))?;
+    writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+    Ok(())
+}
+
 /// Writes a display equation block. Numbered equations use a borderless 3-column layout table
 /// ("left spacer | centered OMML | right-aligned `(SEQ Equation)` with bookmark").
 #[allow(clippy::too_many_arguments)]
@@ -215,15 +254,7 @@ pub fn write_display_math_block(
             p.push_attribute(("w14:textId", "77777777"));
         }
         writer.write_event(Event::Start(p))?;
-        writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
-        let mut sp = BytesStart::new("w:spacing");
-        sp.push_attribute(("w:before", "120"));
-        sp.push_attribute(("w:after", "120"));
-        writer.write_event(Event::Empty(sp))?;
-        let mut jc = BytesStart::new("w:jc");
-        jc.push_attribute(("w:val", "center"));
-        writer.write_event(Event::Empty(jc))?;
-        writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+        write_eq_para_ppr(writer, "center", "120", "120")?;
 
         let bm_id = if embed_anchors {
             label.map(|lbl| {
@@ -263,6 +294,11 @@ pub fn write_display_math_block(
     tbl_w.push_attribute(("w:type", "dxa"));
     writer.write_event(Event::Empty(tbl_w))?;
 
+    let mut tbl_ind = BytesStart::new("w:tblInd");
+    tbl_ind.push_attribute(("w:w", "0"));
+    tbl_ind.push_attribute(("w:type", "dxa"));
+    writer.write_event(Event::Empty(tbl_ind))?;
+
     writer.write_event(Event::Start(BytesStart::new("w:tblBorders")))?;
     for edge in [
         "w:top",
@@ -281,6 +317,20 @@ pub fn write_display_math_block(
     let mut layout = BytesStart::new("w:tblLayout");
     layout.push_attribute(("w:type", "fixed"));
     writer.write_event(Event::Empty(layout))?;
+
+    writer.write_event(Event::Start(BytesStart::new("w:tblCellMar")))?;
+    for (side, val) in [
+        ("w:top", "0"),
+        ("w:left", "0"),
+        ("w:bottom", "0"),
+        ("w:right", "0"),
+    ] {
+        let mut el = BytesStart::new(side);
+        el.push_attribute(("w:w", val));
+        el.push_attribute(("w:type", "dxa"));
+        writer.write_event(Event::Empty(el))?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("w:tblCellMar")))?;
     writer.write_event(Event::End(BytesEnd::new("w:tblPr")))?;
 
     writer.write_event(Event::Start(BytesStart::new("w:tblGrid")))?;
@@ -296,12 +346,14 @@ pub fn write_display_math_block(
     writer.write_event(Event::Empty(BytesStart::new("w:cantSplit")))?;
     writer.write_event(Event::End(BytesEnd::new("w:trPr")))?;
 
-    // Col 1: left spacer
+    // Col 1: left spacer (explicit zero indent to avoid inheriting Normal's 2-char firstLineChars)
     write_eq_cell_start(writer, side_w)?;
-    writer.write_event(Event::Empty(BytesStart::new("w:p")))?;
+    writer.write_event(Event::Start(BytesStart::new("w:p")))?;
+    write_eq_para_ppr(writer, "left", "80", "80")?;
+    writer.write_event(Event::End(BytesEnd::new("w:p")))?;
     writer.write_event(Event::End(BytesEnd::new("w:tc")))?;
 
-    // Col 2: centered formula
+    // Col 2: centered formula (`<m:oMath>` unwrapped from `<m:oMathPara>` for clean table-cell alignment)
     write_eq_cell_start(writer, mid_w)?;
     let mut p_mid = BytesStart::new("w:p");
     if embed_anchors && !para_id.is_empty() {
@@ -309,18 +361,10 @@ pub fn write_display_math_block(
         p_mid.push_attribute(("w14:textId", "77777777"));
     }
     writer.write_event(Event::Start(p_mid))?;
-    writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
-    let mut sp = BytesStart::new("w:spacing");
-    sp.push_attribute(("w:before", "80"));
-    sp.push_attribute(("w:after", "80"));
-    writer.write_event(Event::Empty(sp))?;
-    let mut jc = BytesStart::new("w:jc");
-    jc.push_attribute(("w:val", "center"));
-    writer.write_event(Event::Empty(jc))?;
-    writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+    write_eq_para_ppr(writer, "center", "80", "80")?;
 
     if let Some(res) = omml_res {
-        write_omml_raw(writer, &res.omml_xml)?;
+        write_omml_raw(writer, unwrap_omath_para(&res.omml_xml))?;
     } else {
         write_fallback_note_run(writer, &math.latex)?;
     }
@@ -330,11 +374,7 @@ pub fn write_display_math_block(
     // Col 3: right-aligned equation number with native bookmark + SEQ Equation
     write_eq_cell_start(writer, side_w)?;
     writer.write_event(Event::Start(BytesStart::new("w:p")))?;
-    writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
-    let mut jc_r = BytesStart::new("w:jc");
-    jc_r.push_attribute(("w:val", "right"));
-    writer.write_event(Event::Empty(jc_r))?;
-    writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+    write_eq_para_ppr(writer, "right", "80", "80")?;
 
     let bm_id = if embed_anchors {
         label.map(|lbl| {

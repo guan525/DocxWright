@@ -770,6 +770,12 @@ where
 
     write_seq_field(writer, "Figure", &seq_num.to_string())?;
 
+    // Close bookmark immediately after prefix + number so REF fields insert only e.g. `图 1`
+    // rather than pulling the entire caption text into body prose.
+    if let Some((id, _)) = bm_id {
+        write_bookmark_end(writer, id)?;
+    }
+
     if !caption_inlines.is_empty() {
         writer.write_event(Event::Start(BytesStart::new("w:r")))?;
         let mut t = BytesStart::new("w:t");
@@ -779,10 +785,6 @@ where
         writer.write_event(Event::End(BytesEnd::new("w:t")))?;
         writer.write_event(Event::End(BytesEnd::new("w:r")))?;
         render_inlines(writer, caption_inlines)?;
-    }
-
-    if let Some((id, _)) = bm_id {
-        write_bookmark_end(writer, id)?;
     }
     writer.write_event(Event::End(BytesEnd::new("w:p")))?;
     Ok(())

@@ -8,6 +8,11 @@ pub mod template;
 /// Frozen IR and schema version for Phase 2-4 parallel development.
 pub const SCHEMA_VERSION: &str = "1.0";
 
+/// Strips a single leading UTF-8 BOM (`\u{FEFF}`) commonly written by Windows editors.
+pub fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{FEFF}').unwrap_or(s)
+}
+
 pub use academic::{
     BibliographyFormat, CitationBracketMode, CitationGroup, CitationItem,
     CitationLanguagePostProcess, CrossRef, CrossRefTargetKind, DisplayMathBlock,

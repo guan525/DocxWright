@@ -1255,10 +1255,12 @@ fn write_indent(writer: &mut Writer<Cursor<Vec<u8>>>, style: &RoleStyle) -> Resu
                 ind.push_attribute(("w:firstLineChars", hundredths.to_string().as_str()));
             } else {
                 ind.push_attribute(("w:firstLine", "0"));
+                ind.push_attribute(("w:firstLineChars", "0"));
             }
         }
         IndentValue::Length(len) => {
             ind.push_attribute(("w:firstLine", len.twips.max(0).to_string().as_str()));
+            ind.push_attribute(("w:firstLineChars", "0"));
         }
     }
     writer.write_event(Event::Empty(ind))?;
@@ -1281,8 +1283,10 @@ fn write_role_rpr(
 
     if style.bold {
         writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
+        writer.write_event(Event::Empty(BytesStart::new("w:bCs")))?;
     } else if explicit_toggle_off {
         write_empty_val(writer, "w:b", "0")?;
+        write_empty_val(writer, "w:bCs", "0")?;
     }
     if style.italic {
         writer.write_event(Event::Empty(BytesStart::new("w:i")))?;
@@ -1959,10 +1963,12 @@ fn write_node_ppr_overrides(
                         ind.push_attribute(("w:firstLineChars", hundredths.to_string().as_str()));
                     } else {
                         ind.push_attribute(("w:firstLine", "0"));
+                        ind.push_attribute(("w:firstLineChars", "0"));
                     }
                 }
                 IndentValue::Length(len) => {
                     ind.push_attribute(("w:firstLine", len.twips.max(0).to_string().as_str()));
+                    ind.push_attribute(("w:firstLineChars", "0"));
                 }
             }
         }
@@ -2042,8 +2048,10 @@ fn write_run(
 
             if is_bold {
                 writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
+                writer.write_event(Event::Empty(BytesStart::new("w:bCs")))?;
             } else if let Some(b) = node_patch.and_then(|p| p.bold) {
                 write_empty_val(writer, "w:b", if b { "1" } else { "0" })?;
+                write_empty_val(writer, "w:bCs", if b { "1" } else { "0" })?;
             }
             if run.style.italic {
                 writer.write_event(Event::Empty(BytesStart::new("w:i")))?;
