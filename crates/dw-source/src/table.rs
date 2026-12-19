@@ -1,10 +1,12 @@
 use crate::attrs::{parse_attr_block, parse_bool_attr, split_trailing_attr_block};
 use crate::inline::parse_inline_fragment;
 use dw_model::{
-    deterministic_para_id, Block, BlockKind, CaptionPosition, Diagnostic, InlineNode, RgbColor,
-    SemanticRole, SourceSpan, TableBlock, TableCell, TableColumnSpec, TableRow, TableStyleKind,
-    TableVerticalAlign, TextAlignment,
+    deterministic_para_id, strip_utf8_bom, Block, BlockKind, CaptionPosition, Diagnostic,
+    InlineNode, RgbColor, SemanticRole, SourceSpan, TableBlock, TableCell, TableColumnSpec,
+    TableDataSource, TableRow, TableStyleKind, TableVerticalAlign, TextAlignment,
 };
+use std::fs;
+use std::path::Path;
 
 /// Parsed attributes from a `Table: <caption> {#tbl:main style=three-line repeat-header=true}` header
 /// or a `::: table { ... }` directive header.
@@ -15,12 +17,16 @@ pub(crate) struct ParsedTableMeta {
     pub caption_position: Option<CaptionPosition>,
     pub style: TableStyleKind,
     pub repeat_header: bool,
+    pub csv: Option<String>,
+    pub has_header: bool,
+    pub note: Option<Vec<InlineNode>>,
 }
 
 impl ParsedTableMeta {
     fn new() -> Self {
         Self {
             repeat_header: true,
+            has_header: true,
             ..Self::default()
         }
     }
@@ -239,6 +245,8 @@ pub(crate) fn parse_table_caption_header(
 }
 
 /// Parses an extended `::: table { ... }` directive block into `BlockKind::Table`.
+/// When `csv="..."` is supplied, loads and validates the external CSV file relative to `project_dir`
+/// with strict path-traversal and symlink-escape protection.
 pub(crate) fn parse_extended_table(
     file: &str,
     start_line: usize,
@@ -246,6 +254,7 @@ pub(crate) fn parse_extended_table(
     attrs_raw: Option<&str>,
     content: &str,
     block_index: usize,
+    project_dir: Option<&Path>,
 ) -> Result<Block, Vec<Diagnostic>> {
     let header_span = SourceSpan::new(file, start_line, 1);
     let header_snippet = attrs_raw
@@ -255,6 +264,61 @@ pub(crate) fn parse_extended_table(
     let mut meta = ParsedTableMeta::new();
     if let Some(raw) = attrs_raw {
         apply_table_header_attrs(raw, &header_span, &header_snippet, &mut meta)?;
+    }
+
+    if let Some(csv_rel) = meta.csv.clone() {
+        if !content.trim().is_empty() {
+            return Err(vec![Diagnostic::error(
+                "E3016",
+                &header_span,
+                &header_snippet,
+                "`::: table` 同时指定了 `csv=` 属性与内联表格内容",
+                "请二选一：保留 `csv=\"...\"` 并清空块体，或移除 `csv=` 改用 `header:`/`rows:`。",
+            )]);
+        }
+        let (header_rows, body_rows) = load_csv_table_rows(
+            &csv_rel,
+            meta.has_header,
+            project_dir,
+            &header_span,
+            &header_snippet,
+        )?;
+        let mut table = TableBlock {
+            label: meta.label.clone(),
+            caption: meta.caption,
+            caption_position: meta.caption_position,
+            style: meta.style,
+            repeat_header: meta.repeat_header,
+            columns: Vec::new(),
+            header_rows,
+            body_rows,
+            note: meta.note,
+            data_source: Some(TableDataSource::Csv {
+                path: csv_rel,
+                has_header: meta.has_header,
+                bold_max: false,
+                underline_second: false,
+            }),
+        };
+        let col_count = validate_table_grid(&table, &header_span)?;
+        table.columns = derive_table_columns(&table, col_count);
+
+        let id = meta
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("tbl-{:04}", block_index + 1));
+        let seed = meta.label.as_deref().unwrap_or(file);
+        let para_id = deterministic_para_id(seed, block_index);
+
+        return Ok(Block {
+            id,
+            para_id,
+            role: SemanticRole::Body,
+            kind: BlockKind::Table(Box::new(table)),
+            label: meta.label,
+            inlines: Vec::new(),
+            span: header_span,
+        });
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,7 +441,7 @@ pub(crate) fn parse_extended_table(
         columns: Vec::new(),
         header_rows,
         body_rows,
-        note: None,
+        note: meta.note,
         data_source: None,
     };
 
@@ -454,18 +518,281 @@ fn apply_table_header_attrs(
                     }
                 };
             }
+            "csv" => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err(vec![Diagnostic::error(
+                        "E3020",
+                        span,
+                        snippet,
+                        "`csv=` 路径不能为空",
+                        "请指定项目目录内的相对 CSV 文件路径，例如 `csv=\"data/ablation.csv\"`。",
+                    )]);
+                }
+                meta.csv = Some(trimmed.to_string());
+            }
+            "has-header" => {
+                meta.has_header =
+                    parse_bool_attr(&k, &v, span, snippet, "E3016").map_err(|d| vec![*d])?;
+            }
+            "note" => {
+                let note_inlines = parse_inline_fragment(&span.file, span.line, span.column, &v)?;
+                meta.note = Some(note_inlines);
+            }
             other => {
                 return Err(vec![Diagnostic::error(
                     "E3016",
                     span,
                     snippet,
                     format!("未知的表格属性 `{other}`"),
-                    "支持的属性包括：`{#tbl:...}`、`caption`、`style`、`repeat-header`、`caption-position`。",
+                    "支持的属性包括：`{#tbl:...}`、`caption`、`style`、`repeat-header`、`caption-position`、`csv`、`has-header`、`note`。",
                 )]);
             }
         }
     }
     Ok(())
+}
+
+fn load_csv_table_rows(
+    csv_rel: &str,
+    has_header: bool,
+    project_dir: Option<&Path>,
+    header_span: &SourceSpan,
+    header_snippet: &str,
+) -> Result<(Vec<TableRow>, Vec<TableRow>), Vec<Diagnostic>> {
+    let rel_path = Path::new(csv_rel);
+    if rel_path.is_absolute()
+        || csv_rel.starts_with('/')
+        || csv_rel.starts_with('\\')
+        || rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(vec![Diagnostic::error(
+            "E3020",
+            header_span,
+            header_snippet,
+            format!("CSV 路径存在不安全越界 `{csv_rel}`"),
+            "请使用项目根目录内的相对路径（例如 `csv=\"data/ablation.csv\"`），禁止绝对路径或 `..`。",
+        )]);
+    }
+    let Some(root) = project_dir else {
+        return Err(vec![Diagnostic::error(
+            "E3020",
+            header_span,
+            header_snippet,
+            format!("解析 CSV 表格 `{csv_rel}` 需要提供项目根目录上下文"),
+            "请通过 `load_project_document` 或 CLI `docxwright check/build` 加载包含 `csv=` 的项目。",
+        )]);
+    };
+    let root_canon = fs::canonicalize(root).map_err(|err| {
+        vec![Diagnostic::error(
+            "E3020",
+            header_span,
+            header_snippet,
+            format!("无法规范化项目根目录: {err}"),
+            "请检查项目目录是否存在且具有读取权限。",
+        )]
+    })?;
+    let candidate = root.join(rel_path);
+    let full_canon = fs::canonicalize(&candidate).map_err(|err| {
+        vec![Diagnostic::error(
+            "E3020",
+            header_span,
+            header_snippet,
+            format!("无法读取 CSV 表格文件 `{csv_rel}`: {err}"),
+            "请确认 CSV 文件存在、路径拼写正确且为 UTF-8 编码。",
+        )]
+    })?;
+    if !full_canon.starts_with(&root_canon) {
+        return Err(vec![Diagnostic::error(
+            "E3020",
+            header_span,
+            header_snippet,
+            format!("CSV 路径经符号链接解析后越出项目目录 `{csv_rel}`"),
+            "请将 CSV 数据文件保存在项目根目录以内，避免通过符号链接逃逸。",
+        )]);
+    }
+    let raw = fs::read_to_string(&full_canon).map_err(|err| {
+        vec![Diagnostic::error(
+            "E3020",
+            header_span,
+            header_snippet,
+            format!("读取 CSV 表格文件 `{csv_rel}` 失败: {err}"),
+            "请确保 CSV 文件为 UTF-8 编码且可读。",
+        )]
+    })?;
+    let records = parse_csv_records(strip_utf8_bom(&raw), csv_rel, header_span)?;
+    if records.is_empty() {
+        return Err(vec![Diagnostic::error(
+            "E3021",
+            header_span,
+            header_snippet,
+            format!("CSV 文件 `{csv_rel}` 为空，没有任何数据行"),
+            "请至少提供一行表头或数据记录。",
+        )]);
+    }
+
+    let expected_cols = records[0].1.len();
+    if expected_cols == 0 {
+        return Err(vec![Diagnostic::error(
+            "E3021",
+            &SourceSpan::new(csv_rel, records[0].0, 1),
+            "",
+            format!("CSV 文件 `{csv_rel}` 首行不包含任何列"),
+            "请在 CSV 中提供至少一列数据。",
+        )]);
+    }
+
+    let mut header_rows = Vec::new();
+    let mut body_rows = Vec::new();
+    for (idx, (line_no, fields)) in records.into_iter().enumerate() {
+        if fields.len() != expected_cols {
+            return Err(vec![Diagnostic::error(
+                "E3014",
+                &SourceSpan::new(csv_rel, line_no, 1),
+                fields.join(","),
+                format!(
+                    "CSV 表格列数不齐：第 {line_no} 行有 {} 列，但首行有 {expected_cols} 列",
+                    fields.len()
+                ),
+                "请补齐缺失列或用双引号包裹含逗号的单元格字段。",
+            )]);
+        }
+        let is_header = has_header && idx == 0;
+        let mut cells = Vec::with_capacity(fields.len());
+        for (c_idx, field) in fields.into_iter().enumerate() {
+            let cell_span = SourceSpan::new(csv_rel, line_no, c_idx + 1);
+            let inlines = if field.trim().is_empty() {
+                Vec::new()
+            } else {
+                parse_inline_fragment(csv_rel, line_no, c_idx + 1, field.trim())?
+            };
+            cells.push(TableCell {
+                col_span: 1,
+                row_span: 1,
+                align: None,
+                valign: TableVerticalAlign::Center,
+                bold: is_header,
+                underline: false,
+                shading: None,
+                inlines,
+                span: cell_span,
+            });
+        }
+        let row = TableRow {
+            is_header,
+            cant_split: true,
+            cells,
+        };
+        if is_header {
+            header_rows.push(row);
+        } else {
+            body_rows.push(row);
+        }
+    }
+    Ok((header_rows, body_rows))
+}
+
+/// Pure-Rust RFC 4180 CSV parser returning `(1-based_line_no, fields)` while skipping empty trailing lines.
+fn parse_csv_records(
+    input: &str,
+    file: &str,
+    header_span: &SourceSpan,
+) -> Result<Vec<(usize, Vec<String>)>, Vec<Diagnostic>> {
+    let mut records = Vec::new();
+    let mut chars = input.chars().peekable();
+    let mut line_no = 1usize;
+
+    loop {
+        if chars.peek().is_none() {
+            break;
+        }
+        let row_line = line_no;
+        let mut fields = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut quoted_field = false;
+        let mut saw_any_char = false;
+
+        while let Some(ch) = chars.next() {
+            saw_any_char = true;
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        current.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    if ch == '\n' {
+                        line_no += 1;
+                    }
+                    current.push(ch);
+                }
+                continue;
+            }
+
+            match ch {
+                '"' if current.trim().is_empty() && !quoted_field => {
+                    current.clear();
+                    in_quotes = true;
+                    quoted_field = true;
+                }
+                ',' => {
+                    fields.push(std::mem::take(&mut current));
+                    quoted_field = false;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    line_no += 1;
+                    break;
+                }
+                '\n' => {
+                    line_no += 1;
+                    break;
+                }
+                other => {
+                    current.push(other);
+                }
+            }
+        }
+
+        if in_quotes {
+            return Err(vec![Diagnostic::error(
+                "E3021",
+                &SourceSpan::new(file, row_line, 1),
+                current,
+                format!("CSV 文件 `{file}` 第 {row_line} 行存在未闭合的双引号字段"),
+                "请补全成对的双引号；字段内部的双引号请转义为 `\"\"`。",
+            )]);
+        }
+
+        if !saw_any_char {
+            break;
+        }
+        // Skip blank lines (only whitespace and zero commas).
+        if fields.is_empty() && !quoted_field && current.trim().is_empty() {
+            continue;
+        }
+        fields.push(current);
+        records.push((row_line, fields));
+    }
+
+    if records.is_empty() {
+        return Err(vec![Diagnostic::error(
+            "E3021",
+            header_span,
+            file,
+            format!("CSV 文件 `{file}` 不包含任何有效数据行"),
+            "请至少提供一行表头或数据记录。",
+        )]);
+    }
+
+    Ok(records)
 }
 
 fn parse_extended_row_cells(
@@ -916,4 +1243,146 @@ pub(crate) fn derive_table_columns(table: &TableBlock, col_count: usize) -> Vec<
     }
 
     cols
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(prefix: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "dw_csv_test_{prefix}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(d.join("data")).unwrap();
+        d
+    }
+
+    #[test]
+    fn csv_table_parses_bom_quotes_crlf_and_inline_styles() {
+        let dir = temp_dir("ok");
+        fs::write(
+            dir.join("data/ablation.csv"),
+            "\u{FEFF}方法,\"指标, 说明\",Top-1\r\nBaseline,\"含 \"\"引号\"\"\",76.2\r\n**Ours**,完整模型,**79.4**\r\n\r\n",
+        )
+        .unwrap();
+
+        let blk = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{#tbl:abl caption="消融实验" style=three-line csv="data/ablation.csv" note="注：均值为三次运行。"}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .expect("csv table should parse");
+
+        let BlockKind::Table(tbl) = blk.kind else {
+            panic!("expected table");
+        };
+        assert_eq!(tbl.header_rows.len(), 1);
+        assert_eq!(tbl.body_rows.len(), 2);
+        assert!(tbl.note.is_some());
+        assert!(matches!(
+            tbl.data_source,
+            Some(TableDataSource::Csv {
+                has_header: true,
+                ..
+            })
+        ));
+        assert_eq!(tbl.header_rows[0].cells.len(), 3);
+
+        // Missing file => E3020
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/missing.csv"}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3020");
+
+        // Traversal => E3020
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="../escape.csv"}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3020");
+
+        // Inline body + csv => E3016
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/ablation.csv"}"#),
+            "header:\n  - [a]\n",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3016");
+
+        // Ragged columns => E3014
+        fs::write(dir.join("data/ragged.csv"), "a,b\n1\n").unwrap();
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/ragged.csv"}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3014");
+
+        // Unclosed quote => E3021
+        fs::write(dir.join("data/badq.csv"), "a,b\n\"oops,1\n").unwrap();
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/badq.csv"}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3021");
+
+        // has-header=false puts all rows in body_rows
+        let nh = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/ablation.csv" has-header=false}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap();
+        if let BlockKind::Table(t2) = nh.kind {
+            assert_eq!(t2.header_rows.len(), 0);
+            assert_eq!(t2.body_rows.len(), 3);
+        } else {
+            panic!("expected table");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

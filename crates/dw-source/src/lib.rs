@@ -124,7 +124,8 @@ pub fn load_project_document(
         };
         let content = dw_model::strip_utf8_bom(&raw_content);
 
-        match parse_markdown_document(&rel, content, next_index) {
+        match parse_markdown_document_with_project_dir(&rel, content, next_index, Some(project_dir))
+        {
             Ok(parsed) => {
                 for block in parsed.blocks {
                     let mut dup_found = false;
@@ -238,6 +239,17 @@ pub fn parse_markdown_document(
     input: &str,
     start_index: usize,
 ) -> Result<ParsedMarkdown, Vec<Diagnostic>> {
+    parse_markdown_document_with_project_dir(file, input, start_index, None)
+}
+
+/// Same as [`parse_markdown_document`], resolving external CSV-linked tables (`csv="..."`)
+/// securely relative to `project_dir`.
+pub fn parse_markdown_document_with_project_dir(
+    file: &str,
+    input: &str,
+    start_index: usize,
+    project_dir: Option<&Path>,
+) -> Result<ParsedMarkdown, Vec<Diagnostic>> {
     let input = dw_model::strip_utf8_bom(input);
     let segments = segment_semantic_slots(file, input)?;
     let mut blocks = Vec::new();
@@ -330,6 +342,7 @@ pub fn parse_markdown_document(
                     attrs_raw.as_deref(),
                     &content,
                     block_index,
+                    project_dir,
                 ) {
                     Ok(tbl_block) => {
                         block_index += 1;

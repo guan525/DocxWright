@@ -2,6 +2,7 @@
 //! comment/revision parsing, and three-way merge conflict detection (Phase 4).
 
 pub mod align;
+pub mod apply;
 pub mod baseline;
 pub mod extract;
 pub mod merge;
@@ -10,6 +11,7 @@ pub use align::{
     align_blocks, similarity_bp, BOOKMARK_EXACT_CONFIDENCE_BP, DEFAULT_MIN_CONFIDENCE_BP,
     PARA_ID_EXACT_CONFIDENCE_BP,
 };
+pub use apply::{apply_safe_patches_to_project, backfill_page_and_line_hints, ApplyPatchesOutcome};
 pub use baseline::{
     build_baseline, hash_content, hash_normalized_text, load_baseline, load_baseline_from_path,
     normalize_text, plain_text_preview, sanitize_bookmark_name, save_baseline,

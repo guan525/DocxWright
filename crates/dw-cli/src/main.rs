@@ -15,9 +15,9 @@ use dw_source::{
     ROLE_PROPERTIES,
 };
 use dw_sync::{
-    apply_safe_word_edits_preview, build_baseline, draft_response_letter, format_patch_preview,
-    load_baseline, save_baseline, sync_docx_against_source_with_threshold,
-    DEFAULT_MIN_CONFIDENCE_BP,
+    apply_safe_patches_to_project, apply_safe_word_edits_preview, backfill_page_and_line_hints,
+    build_baseline, draft_response_letter, format_patch_preview, load_baseline, save_baseline,
+    sync_docx_against_source_with_threshold, ApplyPatchesOutcome, DEFAULT_MIN_CONFIDENCE_BP,
 };
 use dw_template::{
     check_required_slots, external_citation_diagnostics, extract_shell_docx, inspect_docx_file,
@@ -25,8 +25,9 @@ use dw_template::{
     synthetic_elsevier_nn_manifest, synthetic_ieee_tpami_manifest, DEFAULT_STRIP_METADATA_FIELDS,
 };
 use dw_winword::{
-    load_page_fingerprints, refresh_fields_and_export_qa, refresh_fields_in_place,
-    save_page_fingerprints, sha256_hex,
+    check_fonts_available, collect_required_fonts, load_page_fingerprints, load_page_texts,
+    refresh_fields_and_export_qa_detailed, refresh_fields_in_place, save_page_fingerprints,
+    save_page_texts, sha256_hex,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -121,6 +122,9 @@ enum Commands {
         /// Minimum fuzzy alignment confidence in basis points (0..=10000)
         #[arg(long, default_value_t = DEFAULT_MIN_CONFIDENCE_BP)]
         min_confidence: u16,
+        /// Atomically write back conflict-free Word-only edits into source Markdown (blocked on any conflict)
+        #[arg(long)]
+        apply: bool,
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -172,6 +176,12 @@ enum Commands {
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+    },
+    /// Start the pure-Rust stdio JSON-RPC 2.0 MCP Server for AI Agents
+    Mcp {
+        /// Default project root directory served by MCP tools
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
     },
 }
 
@@ -419,8 +429,9 @@ fn main() -> ExitCode {
             input,
             dir,
             min_confidence,
+            apply,
             format,
-        } => cmd_sync(&dir, &input, min_confidence, format),
+        } => cmd_sync(&dir, &input, min_confidence, apply, format),
         Commands::Diff {
             track_changes,
             dir,
@@ -455,6 +466,13 @@ fn main() -> ExitCode {
             timeout,
             format,
         ),
+        Commands::Mcp { dir } => match dw_mcp::run_stdio_server(&dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: MCP server failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -1432,7 +1450,7 @@ fn cmd_check(dir: &Path, strict_flag: bool, format: OutputFormat) -> ExitCode {
     let cfg_path = config_display_path(dir);
     let mut tpl_diags = Vec::new();
     let tpl_pkg = load_optional_template(dir, &config, &mut tpl_diags);
-    let (_, mut diagnostics) = resolve_styles(
+    let (styles, mut diagnostics) = resolve_styles(
         &config,
         &cfg_path,
         raw_cfg.as_deref(),
@@ -1446,6 +1464,8 @@ fn cmd_check(dir: &Path, strict_flag: bool, format: OutputFormat) -> ExitCode {
     }
     diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
     let _ = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
+    let required_fonts = collect_required_fonts(&styles);
+    diagnostics.extend(check_fonts_available(&required_fonts, &cfg_path));
 
     let errors = diagnostics.iter().filter(|d| d.is_error()).count();
     let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();
@@ -1564,6 +1584,10 @@ fn cmd_build(
     }
     diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
     let bibliography_raw = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
+    if config.build.check_fonts {
+        let required_fonts = collect_required_fonts(&styles);
+        diagnostics.extend(check_fonts_available(&required_fonts, &cfg_path));
+    }
     let effective_blind = blind_flag || config.project.blind_mode;
 
     let has_errors = diagnostics.iter().any(Diagnostic::is_error);
@@ -1870,13 +1894,20 @@ struct SyncCliReport {
     revision_count: usize,
     external_citation_count: usize,
     patch_preview: String,
+    apply_outcome: Option<ApplyPatchesOutcome>,
     result: Option<dw_model::SyncResult>,
     response_letter: Vec<dw_model::ResponseLetterEntry>,
     message: String,
     diagnostics: Vec<Diagnostic>,
 }
 
-fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat) -> ExitCode {
+fn cmd_sync(
+    dir: &Path,
+    input: &Path,
+    min_confidence: u16,
+    apply: bool,
+    format: OutputFormat,
+) -> ExitCode {
     let config = match load_project_config(dir) {
         Ok(c) => c,
         Err(diagnostics) => {
@@ -1890,6 +1921,7 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
                     revision_count: 0,
                     external_citation_count: 0,
                     patch_preview: String::new(),
+                    apply_outcome: None,
                     result: None,
                     response_letter: Vec::new(),
                     message: "读取项目配置失败".to_string(),
@@ -1912,6 +1944,7 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
                     revision_count: 0,
                     external_citation_count: 0,
                     patch_preview: String::new(),
+                    apply_outcome: None,
                     result: None,
                     response_letter: Vec::new(),
                     message: "读取当前底稿失败".to_string(),
@@ -1934,6 +1967,7 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
                     revision_count: 0,
                     external_citation_count: 0,
                     patch_preview: String::new(),
+                    apply_outcome: None,
                     result: None,
                     response_letter: Vec::new(),
                     message: format!(
@@ -1958,6 +1992,7 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
                     revision_count: 0,
                     external_citation_count: 0,
                     patch_preview: String::new(),
+                    apply_outcome: None,
                     result: None,
                     response_letter: Vec::new(),
                     message: format!("无法读取输入 .docx `{}`: {err}", input.display()),
@@ -1968,7 +2003,7 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
         }
     };
 
-    let sync_result =
+    let mut sync_result =
         match sync_docx_against_source_with_threshold(&baseline, &doc, &docx_bytes, min_confidence)
         {
             Ok(r) => r,
@@ -1983,6 +2018,7 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
                         revision_count: 0,
                         external_citation_count: 0,
                         patch_preview: String::new(),
+                        apply_outcome: None,
                         result: None,
                         response_letter: Vec::new(),
                         message: format!("回流解析失败: {err}"),
@@ -1994,7 +2030,48 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
         };
     let patches = apply_safe_word_edits_preview(&baseline, &doc, &docx_bytes).unwrap_or_default();
     let patch_preview = format_patch_preview(&patches);
-    let response_letter = draft_response_letter(&sync_result.todos, &sync_result.comments);
+    let mut response_letter = draft_response_letter(&sync_result.todos, &sync_result.comments);
+
+    // Backfill page/line hints from latest Word COM per-page text snapshot when available.
+    let page_texts_path = dir
+        .join(".docxwright")
+        .join("cache")
+        .join("page_texts.json");
+    if let Ok(entries) = load_page_texts(&page_texts_path) {
+        let pairs: Vec<(u32, String)> = entries
+            .into_iter()
+            .map(|e| (e.page_number, e.text))
+            .collect();
+        backfill_page_and_line_hints(&mut sync_result.todos, &mut response_letter, &pairs);
+    }
+
+    let apply_outcome = if apply {
+        match apply_safe_patches_to_project(dir, &sync_result, &patches) {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                print_sync_report(
+                    format,
+                    &SyncCliReport {
+                        ok: false,
+                        auto_merged_count: sync_result.auto_merged_blocks.len(),
+                        conflict_count: sync_result.conflicts.len(),
+                        comment_count: sync_result.comments.len(),
+                        revision_count: sync_result.revisions.len(),
+                        external_citation_count: sync_result.external_citations.len(),
+                        patch_preview,
+                        apply_outcome: None,
+                        result: Some(sync_result),
+                        response_letter,
+                        message: format!("安全写回失败: {err}"),
+                        diagnostics: Vec::new(),
+                    },
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
 
     let auto_merged_count = sync_result.auto_merged_blocks.len();
     let conflict_count = sync_result.conflicts.len();
@@ -2002,14 +2079,28 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
     let revision_count = sync_result.revisions.len();
     let external_citation_count = sync_result.external_citations.len();
     let diagnostics = sync_result.diagnostics.clone();
-    let ok = conflict_count == 0;
-    let message = if ok {
+    let ok = conflict_count == 0
+        && !matches!(
+            apply_outcome,
+            Some(ApplyPatchesOutcome::BlockedByConflicts { .. })
+        );
+    let message = if !ok {
         format!(
-            "同步分析完成：自动合并 {auto_merged_count} 块，批注 {comment_count} 条，修订 {revision_count} 处，第三方文献域 {external_citation_count} 处"
+            "检测到 {conflict_count} 处三方合并冲突（绝不静默覆盖，未修改任何源文件），自动合并候选 {auto_merged_count} 块"
+        )
+    } else if let Some(ApplyPatchesOutcome::Applied {
+        applied_count,
+        ref modified_files,
+        ..
+    }) = apply_outcome
+    {
+        format!(
+            "已安全写回 {applied_count} 处无冲突修订至 {}；批注 {comment_count} 条，修订 {revision_count} 处，第三方文献域 {external_citation_count} 处",
+            modified_files.join(", ")
         )
     } else {
         format!(
-            "检测到 {conflict_count} 处三方合并冲突（绝不静默覆盖），自动合并候选 {auto_merged_count} 块"
+            "同步分析完成：自动合并 {auto_merged_count} 块，批注 {comment_count} 条，修订 {revision_count} 处，第三方文献域 {external_citation_count} 处"
         )
     };
 
@@ -2023,6 +2114,7 @@ fn cmd_sync(dir: &Path, input: &Path, min_confidence: u16, format: OutputFormat)
             revision_count,
             external_citation_count,
             patch_preview,
+            apply_outcome,
             result: Some(sync_result),
             response_letter,
             message,
@@ -2348,18 +2440,29 @@ fn cmd_inspect(
         },
     };
 
-    match refresh_fields_and_export_qa(&req, &current_fingerprints) {
-        Ok(qa) => {
-            let updated_fps: Vec<PageFingerprint> = (1..=qa.diff.total_pages_after)
-                .map(|p| PageFingerprint {
-                    page_number: p,
-                    content_hash: current_fingerprints
-                        .first()
-                        .map(|f| f.content_hash.clone())
-                        .unwrap_or_default(),
-                    block_ids: Vec::new(),
-                })
-                .collect();
+    let page_texts_path = dir
+        .join(".docxwright")
+        .join("cache")
+        .join("page_texts.json");
+    match refresh_fields_and_export_qa_detailed(&req, &current_fingerprints) {
+        Ok((qa, page_texts, effective_fps)) => {
+            if !page_texts.is_empty() {
+                let _ = save_page_texts(&page_texts_path, &page_texts);
+            }
+            let updated_fps = if !effective_fps.is_empty() {
+                effective_fps
+            } else {
+                (1..=qa.diff.total_pages_after)
+                    .map(|p| PageFingerprint {
+                        page_number: p,
+                        content_hash: current_fingerprints
+                            .first()
+                            .map(|f| f.content_hash.clone())
+                            .unwrap_or_default(),
+                        block_ids: Vec::new(),
+                    })
+                    .collect()
+            };
             let _ = save_page_fingerprints(&fp_path, &updated_fps);
             let diags = qa.warnings.clone();
             let msg = format!(

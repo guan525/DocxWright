@@ -3,15 +3,22 @@
 
 pub mod com;
 pub mod error;
+pub mod fonts;
 pub mod incremental;
 pub mod lock;
 pub mod pdf_render;
 
 pub use com::{
-    refresh_fields_and_export_qa, refresh_fields_and_export_qa_with_backend,
-    refresh_fields_in_place, MicrosoftWordBackend, WordBackend,
+    compute_page_fingerprints_from_texts, load_page_texts, refresh_fields_and_export_qa,
+    refresh_fields_and_export_qa_detailed, refresh_fields_and_export_qa_detailed_with_backend,
+    refresh_fields_and_export_qa_with_backend, refresh_fields_in_place, save_page_texts,
+    MicrosoftWordBackend, PageTextEntry, WordBackend,
 };
 pub use error::WinWordError;
+pub use fonts::{
+    check_fonts_against_set, check_fonts_available, collect_required_fonts, list_installed_fonts,
+    parse_reg_query_fonts,
+};
 pub use incremental::{
     compute_page_diff, expand_and_merge_ranges, is_page_in_ranges, load_page_fingerprints,
     page_png_path, save_page_fingerprints, sha256_hex,

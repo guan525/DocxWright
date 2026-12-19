@@ -44,12 +44,15 @@
   - `dw-ooxml` + `dw-cli` 接入：新增按需 `<w:ins>`/`<w:del>` Track Changes Diff 生成器（中英混排 token 级对比 + `<w:trackRevisions/>`）、`sync`、`diff --track-changes`、`inspect --render-pages`、`build --refresh-fields`，并补齐盲审 `E4020` 敏感词残留写盘阻断与 Windows 文件锁回退单测。
   - 实测门槛：`cargo fmt --all -- --check` 零差异、`cargo clippy --workspace --all-targets -- -D warnings` 零警告零 manifest hint、`cargo test --workspace` **93/93 通过**，本机 **Microsoft Word 16 COM + WinRT `Windows.Data.Pdf`** 串行 **6/6 通过**（含 4 页 PDF → PNG 与仅重渲染 `[1..=2]` 页增量断言，`WINWORD` 零残留），零二进制与零官方版权模板入库。
 
-## Phase 5：MCP Server 封装与研究生杀手级体验
+## Phase 5：MCP Server 封装与研究生杀手级体验 — ✅ 已完成（`v0.6.0-phase5`）
 - **目标**：让主流 AI Agent（如 Antigravity / Claude / Cursor 等）即插即用。
-- **验收门槛**：
-  - `dw-mcp` 暴露局部读写、大纲摘要、 dry-run 样式修改、校验、编译、模板提取、批注同步、Diff、截图质检等工具；
-  - 批注回流可输出结构化修改待办清单，并辅助生成带真实页码/行号的 Response Letter 草稿；
-  - 可选增强：CSV 数据直连三线表、字体缺失检测完善。
+- **已完成与验收结果**：
+  - `dw-mcp` 纯 Rust stdio JSON-RPC 2.0 MCP Server（零新增外部依赖，经 `docxwright mcp [--dir .]` 启动），暴露 12 个高内聚省上下文语义工具：`dw_outline`、`dw_read_section`、`dw_edit_section`、`dw_style_preview`、`dw_style_set`、`dw_check`、`dw_build`、`dw_template_learn`、`dw_template_list`、`dw_diff_track_changes`、`dw_sync`、`dw_inspect_pages`。
+  - `sync --apply` 安全原子写回：仅在零冲突时写回“仅 Word 端修改”的安全补丁（保留 UTF-8 BOM 与 CRLF/LF），任一三方冲突立即硬拦截且不触碰源文件；同时结合 `inspect` 缓存的逐页文本回填 Response Letter 页码/行号。
+  - CSV 直连三线表：`::: table {#tbl:... caption="..." style=three-line csv="data/ablation.csv"}`（纯 Rust RFC 4180 解析器、BOM 剥离、行内样式、`canonicalize` 防穿越与 symlink 逃逸校验、缺失/畸形 Fail-Fast 报错）。
+  - 本机 Windows 字体可用性检测（只读查询 HKLM/HKCU 注册表 + 中英文别名字典，缺失发非阻断警告 `W3151`）。
+  - `inspect` 升级为 Word COM 真实逐页文本指纹映射（`page_texts.json` + `page_fingerprints.json`），编辑单页仅重渲染变动页及邻页区间。
+  - 随仓附带精简 Agent Skill（`skills/docxwright/SKILL.md`）与 stdio JSON-RPC E2E 集成测试。
 
 ## Phase 6：工程打磨与开源推广准备
 - **目标**：降低非程序员研究生的使用门槛。

@@ -18,6 +18,7 @@ dw-ooxml.workspace = true
 dw-template.workspace = true
 dw-winword.workspace = true
 dw-sync.workspace = true
+dw-mcp.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

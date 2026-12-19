@@ -8,7 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![Status](https://img.shields.io/badge/status-phase%204%20complete%20%28v0.5.1%29-brightgreen)](#当前状态)
+[![Status](https://img.shields.io/badge/status-phase%205%20complete%20%28v0.6.0%29-brightgreen)](#当前状态)
 [![Language](https://img.shields.io/badge/engine-Rust-orange)](#技术栈与环境)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20Word-0078D4)](#技术栈与环境)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -21,7 +21,7 @@
 
 ## 当前状态
 
-**Phase 0 ~ Phase 4（至 `v0.5.1`）已完成并通过真实 Microsoft Word 16 端到端验证！** 已打通 `dw-model` / `dw-source` / `dw-ooxml` / `dw-template` / `dw-winword` / `dw-sync` / `dw-cli` 全链路：语义寻址与防改错、三线表/合并单元格/图片/原生 OMML 公式/原生脚注/GB/T 7714 双语与 IEEE 引用、模板包学习与盲审脱敏、Word COM 域刷新 + WinRT `Windows.Data.Pdf` 增量视觉质检、双向锚点回流与三方冲突检测，以及表格单元格级 Track Changes Diff。进度详情见 [ROADMAP.md](docs/ROADMAP.md)。
+**Phase 0 ~ Phase 5（`v0.6.0-phase5`）已完成并通过真实 Microsoft Word 16 与 MCP stdio E2E 验证！** 已打通 `dw-model` / `dw-source` / `dw-ooxml` / `dw-template` / `dw-winword` / `dw-sync` / `dw-mcp` / `dw-cli` 全链路：语义寻址与防改错、三线表/合并单元格/CSV 直连表格/图片/原生 OMML 公式/原生脚注/GB/T 7714 双语与 IEEE 引用、模板包学习与盲审脱敏、本机字体缺失警告（`W3151`）、Word COM 域刷新 + 真实逐页指纹 + WinRT `Windows.Data.Pdf` 增量视觉质检、双向锚点回流/`sync --apply` 安全写回/Response Letter 页码行号回填、表格单元格级 Track Changes Diff，以及 12 工具纯 Rust MCP Server（`docxwright mcp`）与随仓 Agent Skill（[`skills/docxwright/SKILL.md`](skills/docxwright/SKILL.md)）。进度详情见 [ROADMAP.md](docs/ROADMAP.md)。
 
 ---
 
@@ -113,11 +113,14 @@ docxwright build --dir my-paper --refresh-fields
 # 按需生成带 Word 原生修订痕迹（Track Changes，含表格单元格级）的对比稿
 docxwright diff --track-changes --dir my-paper -o output/diff_review.docx
 
-# 将导师在 Word 中的手改与批注精准回流进语义底稿（含三方冲突检测）
+# 将导师在 Word 中的手改与批注精准回流进语义底稿（预览；无冲突可加 --apply 安全写回）
 docxwright sync --input mentor_annotated.docx --dir my-paper
 
-# 导出各页 PDF/PNG 截图，供多模态 AI 进行排版与爆页视觉质检
+# 导出各页 PDF/PNG 截图，供多模态 AI 进行排版与爆页视觉质检（真实逐页增量指纹）
 docxwright inspect --dir my-paper --render-pages
+
+# 启动纯 Rust stdio JSON-RPC 2.0 MCP Server（暴露 12 个语义工具）
+docxwright mcp --dir my-paper
 ```
 
 ---

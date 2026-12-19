@@ -1,0 +1,22 @@
+[package]
+name = "dw-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust stdio JSON-RPC 2.0 MCP Server exposing DocxWright semantic tools"
+
+[dependencies]
+dw-model.workspace = true
+dw-source.workspace = true
+dw-ooxml.workspace = true
+dw-template.workspace = true
+dw-winword.workspace = true
+dw-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
