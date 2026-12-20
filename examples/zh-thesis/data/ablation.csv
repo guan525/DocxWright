@@ -1,0 +1,4 @@
+方法名称,Top-1 准确率 (%),参数量 (M),相对基线耗时 (ms)
+Baseline-Small,74.8,18.2,12.4
+Baseline-Large,76.9,25.6,19.8
+**DocxWright-Net (Ours)**,**80.3**,**21.1**,**13.1**

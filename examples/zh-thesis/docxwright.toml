@@ -1,0 +1,18 @@
+[project]
+title = "面向学术写作的语义排版与双向协同研究"
+language = "zh-CN"
+manuscript_dir = "manuscript"
+bibliography = "references.bib"
+blind_mode = false
+
+[build]
+output = "output/thesis.docx"
+embed_anchors = true
+refresh_fields = false
+check_fonts = true
+strict_check = false
+
+[fonts]
+ascii = "Times New Roman"
+east_asia = "SimSun"
+body_size_half_pt = 24

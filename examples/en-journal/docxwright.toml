@@ -1,0 +1,18 @@
+[project]
+title = "Semantic Authoring for Reproducible Academic Word Manuscripts"
+language = "en-US"
+manuscript_dir = "manuscript"
+bibliography = "references.bib"
+blind_mode = false
+
+[build]
+output = "output/paper.docx"
+embed_anchors = true
+refresh_fields = false
+check_fonts = true
+strict_check = false
+
+[fonts]
+ascii = "Times New Roman"
+east_asia = "SimSun"
+body_size_half_pt = 21
