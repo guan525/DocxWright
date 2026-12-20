@@ -8,7 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![Status](https://img.shields.io/badge/status-phase%205%20complete%20%28v0.6.0%29-brightgreen)](#current-status)
+[![Status](https://img.shields.io/badge/status-phase%206%20complete%20%28v0.7.0%29-brightgreen)](#current-status)
 [![Language](https://img.shields.io/badge/engine-Rust-orange)](#tech-stack--target-platform)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20Word-0078D4)](#tech-stack--target-platform)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -21,11 +21,12 @@
 
 ## Current Status
 
-**Phase 0–5 (`v0.6.0-phase5`) are complete and verified against Microsoft Word 16 and stdio JSON-RPC E2E tests!** The `dw-model` / `dw-source` / `dw-ooxml` / `dw-template` / `dw-winword` / `dw-sync` / `dw-mcp` / `dw-cli` workspace now delivers semantic addressing with dry-run ambiguity guards, three-line/merged/CSV-linked tables, embedded images, native OMML equations, native footnotes, bilingual GB/T 7714 & IEEE citations, template learning & blind-review sanitization, Windows font availability checks (`W3151`), Word COM field refresh + per-page incremental fingerprinting + WinRT `Windows.Data.Pdf` visual QA, round-trip sync with safe `--apply` & Response Letter page/line backfill, cell-level Track Changes diff, a 12-tool pure-Rust MCP Server (`docxwright mcp`), and a bundled Agent Skill ([`skills/docxwright/SKILL.md`](skills/docxwright/SKILL.md)). See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+**Phase 0–6 (`v0.7.0-phase6`) are complete and verified against Microsoft Word 16, stdio JSON-RPC E2E tests, and single-file Windows Release builds!** Includes `docxwright doctor` / `dw_doctor`, a 13-tool pure-Rust MCP Server (`docxwright mcp`), GitHub Releases packaging (`.github/workflows/release.yml`), two zero-binary starter examples ([`examples/zh-thesis/`](examples/zh-thesis/) and [`examples/en-journal/`](examples/en-journal/)), CSV-linked aligned three-line tables (`align=l,c,c,r`), font checks (`W3151`), real per-page incremental visual QA, safe `sync --apply`, and cell-level Track Changes diff. See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) (Chinese onboarding + MCP setup) and [`docs/ROADMAP.md`](docs/ROADMAP.md). A lightweight Tauri desktop shell remains an optional future milestone pending community feedback.
 
-### Quick CLI Examples
+### Quick CLI & MCP Examples
 
 ```bash
+docxwright doctor
 docxwright init my-paper
 docxwright outline --dir my-paper
 docxwright template learn --input path/to/template.docx --slug my-journal --extract-shell
@@ -36,6 +37,17 @@ docxwright diff --track-changes --dir my-paper -o output/diff_review.docx
 docxwright sync --input mentor_annotated.docx --dir my-paper
 docxwright inspect --dir my-paper --render-pages
 docxwright mcp --dir my-paper
+```
+
+```json
+{
+  "mcpServers": {
+    "docxwright": {
+      "command": "D:\\Tools\\DocxWright\\docxwright.exe",
+      "args": ["mcp", "--dir", "D:\\MyPaperDemo"]
+    }
+  }
+}
 ```
 
 ---

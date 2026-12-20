@@ -54,9 +54,12 @@
   - `inspect` 升级为 Word COM 真实逐页文本指纹映射（`page_texts.json` + `page_fingerprints.json`），编辑单页仅重渲染变动页及邻页区间。
   - 随仓附带精简 Agent Skill（`skills/docxwright/SKILL.md`）与 stdio JSON-RPC E2E 集成测试。
 
-## Phase 6：工程打磨与开源推广准备
+## Phase 6：工程打磨与开源推广准备 — ✅ 已完成（`v0.7.0-phase6`）
 - **目标**：降低非程序员研究生的使用门槛。
-- **验收门槛**：
-  - 单文件 Windows `.exe` Release 打包与 GitHub Actions CI（测试 + 构建）；
-  - 完整快速上手示例（含中文学位论文与英文期刊示例项目）、录屏/对比 GIF、Agent Skill 集成说明；
-  - 视反馈评估是否增加轻量桌面外壳（Tauri）。
+- **已完成与验收结果**：
+  - `docxwright doctor` 与 MCP `dw_doctor` 一键只读环境自检（OS/架构、Word COM 版本探测且零进程残留、WinRT `Windows.Data.Pdf` 可用性、常用学术字体核对与修复建议，支持文本与 `--format json`）。
+  - CSV 直连三线表支持可选逐列对齐 `align=l,c,c,r`（兼容 `left`/`center`/`right`），非法值报 `E3016`、列数不齐报 `E3014`，并同步更新 `docs/SPEC_SOURCE_SYNTAX.md`。
+  - 新增两套零二进制纯文本开箱示例：[`examples/zh-thesis/`](../examples/zh-thesis/) 与 [`examples/en-journal/`](../examples/en-journal/)（均经集成测试验证 `check --strict`、`build`、`--blind` 与双顶刊合成预设切换）。
+  - 新增 [`docs/QUICKSTART.md`](QUICKSTART.md)（含 Antigravity / Claude Code / Cursor 一键 MCP JSON 配置与 Skill 安装指引），更新 `README.md` / `README.en.md`。
+  - 根 `Cargo.toml` 配置 `[profile.release]`（`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`），新增 `.github/workflows/release.yml` 自动打包 `docxwright-x86_64-pc-windows-msvc.zip` + `SHA256SUMS.txt` 并发布 GitHub Release。
+  - **可选后续规划**：轻量桌面外壳（Tauri）将在收集真实社区反馈后视需求评估，本阶段暂不引入。

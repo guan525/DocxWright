@@ -55,3 +55,8 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Ole",
     "Win32_System_Variant",
 ] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

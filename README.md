@@ -8,7 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![Status](https://img.shields.io/badge/status-phase%205%20complete%20%28v0.6.0%29-brightgreen)](#当前状态)
+[![Status](https://img.shields.io/badge/status-phase%206%20complete%20%28v0.7.0%29-brightgreen)](#当前状态)
 [![Language](https://img.shields.io/badge/engine-Rust-orange)](#技术栈与环境)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20Word-0078D4)](#技术栈与环境)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -21,7 +21,9 @@
 
 ## 当前状态
 
-**Phase 0 ~ Phase 5（`v0.6.0-phase5`）已完成并通过真实 Microsoft Word 16 与 MCP stdio E2E 验证！** 已打通 `dw-model` / `dw-source` / `dw-ooxml` / `dw-template` / `dw-winword` / `dw-sync` / `dw-mcp` / `dw-cli` 全链路：语义寻址与防改错、三线表/合并单元格/CSV 直连表格/图片/原生 OMML 公式/原生脚注/GB/T 7714 双语与 IEEE 引用、模板包学习与盲审脱敏、本机字体缺失警告（`W3151`）、Word COM 域刷新 + 真实逐页指纹 + WinRT `Windows.Data.Pdf` 增量视觉质检、双向锚点回流/`sync --apply` 安全写回/Response Letter 页码行号回填、表格单元格级 Track Changes Diff，以及 12 工具纯 Rust MCP Server（`docxwright mcp`）与随仓 Agent Skill（[`skills/docxwright/SKILL.md`](skills/docxwright/SKILL.md)）。进度详情见 [ROADMAP.md](docs/ROADMAP.md)。
+**Phase 0 ~ Phase 6（`v0.7.0-phase6`）全部完成并通过真实 Microsoft Word 16、MCP stdio E2E 与 Release 单文件实测验收！** 现已提供单文件 Windows Release 自动打包工作流、`docxwright doctor` / `dw_doctor` 环境自检、13 工具纯 Rust MCP Server、两套纯文本开箱示例（[`examples/zh-thesis/`](examples/zh-thesis/) 与 [`examples/en-journal/`](examples/en-journal/)）、CSV 直连列对齐三线表（`align=l,c,c,r`）、本机字体缺失警告（`W3151`）、真实逐页指纹增量视觉质检、`sync --apply` 安全写回与表格单元格级 Track Changes Diff。
+
+> 5 分钟上手、Release 安装与 Antigravity / Claude Code / Cursor MCP 接入配置请见 **[`docs/QUICKSTART.md`](docs/QUICKSTART.md)**（桌面端 Tauri 外壳作为未来社区反馈后的可选规划，本阶段暂不引入）。
 
 ---
 
@@ -71,6 +73,7 @@
 
 ## 文档导航
 
+- 🚀 [5 分钟快速上手与 MCP 接入指南](docs/QUICKSTART.md) — 单文件下载/构建、`doctor` 自检、示例跑通与 Antigravity / Claude Code / Cursor 配置
 - 📐 [架构设计蓝图](docs/ARCHITECTURE.md) — 单真相源结构、模板学习引擎、隐形锚点、三方合并、Word COM 集成与安全策略
 - 🎓 [研究生全场景产品评估](docs/PRODUCT_SCENARIOS.md) — 站在文科/理工/生医/硕博毕业/中英文投稿/导师协同/盲审等视角的产品检视
 - 📝 [源语法与项目布局草案](docs/SPEC_SOURCE_SYNTAX.md) — 增强版 Markdown 标记、公式、三线表、交叉引用与模板包结构
@@ -119,8 +122,24 @@ docxwright sync --input mentor_annotated.docx --dir my-paper
 # 导出各页 PDF/PNG 截图，供多模态 AI 进行排版与爆页视觉质检（真实逐页增量指纹）
 docxwright inspect --dir my-paper --render-pages
 
-# 启动纯 Rust stdio JSON-RPC 2.0 MCP Server（暴露 12 个语义工具）
+# 首次使用先跑只读环境自检（OS / Word COM 版本 / WinRT PDF / 常用学术字体）
+docxwright doctor
+
+# 启动纯 Rust stdio JSON-RPC 2.0 MCP Server（暴露 13 个语义工具）
 docxwright mcp --dir my-paper
+```
+
+### MCP 客户端接入片段（复制即用）
+
+```json
+{
+  "mcpServers": {
+    "docxwright": {
+      "command": "D:\\Tools\\DocxWright\\docxwright.exe",
+      "args": ["mcp", "--dir", "D:\\MyPaperDemo"]
+    }
+  }
+}
 ```
 
 ---
