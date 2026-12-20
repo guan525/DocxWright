@@ -20,6 +20,7 @@ pub(crate) struct ParsedTableMeta {
     pub csv: Option<String>,
     pub has_header: bool,
     pub note: Option<Vec<InlineNode>>,
+    pub col_aligns: Option<Vec<TextAlignment>>,
 }
 
 impl ParsedTableMeta {
@@ -302,6 +303,13 @@ pub(crate) fn parse_extended_table(
         };
         let col_count = validate_table_grid(&table, &header_span)?;
         table.columns = derive_table_columns(&table, col_count);
+        apply_column_align_override(
+            meta.col_aligns.as_deref(),
+            &mut table,
+            col_count,
+            &header_span,
+            &header_snippet,
+        )?;
 
         let id = meta
             .label
@@ -447,6 +455,13 @@ pub(crate) fn parse_extended_table(
 
     let col_count = validate_table_grid(&table, &header_span)?;
     table.columns = derive_table_columns(&table, col_count);
+    apply_column_align_override(
+        meta.col_aligns.as_deref(),
+        &mut table,
+        col_count,
+        &header_span,
+        &header_snippet,
+    )?;
 
     let id = meta
         .label
@@ -539,16 +554,91 @@ fn apply_table_header_attrs(
                 let note_inlines = parse_inline_fragment(&span.file, span.line, span.column, &v)?;
                 meta.note = Some(note_inlines);
             }
+            "align" => {
+                let parsed = parse_table_column_aligns(&v, span, snippet)?;
+                meta.col_aligns = Some(parsed);
+            }
             other => {
                 return Err(vec![Diagnostic::error(
                     "E3016",
                     span,
                     snippet,
                     format!("未知的表格属性 `{other}`"),
-                    "支持的属性包括：`{#tbl:...}`、`caption`、`style`、`repeat-header`、`caption-position`、`csv`、`has-header`、`note`。",
+                    "支持的属性包括：`{#tbl:...}`、`caption`、`style`、`repeat-header`、`caption-position`、`csv`、`has-header`、`align`、`note`。",
                 )]);
             }
         }
+    }
+    Ok(())
+}
+
+fn parse_table_column_aligns(
+    raw: &str,
+    span: &SourceSpan,
+    snippet: &str,
+) -> Result<Vec<TextAlignment>, Vec<Diagnostic>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(vec![Diagnostic::error(
+            "E3016",
+            span,
+            snippet,
+            "`align=` 列对齐列表不能为空",
+            "请使用逗号分隔的对齐方式，例如 `align=l,c,c,r` 或 `align=left,center,center,right`。",
+        )]);
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        let align = match token.as_str() {
+            "left" | "l" => TextAlignment::Left,
+            "center" | "centre" | "c" => TextAlignment::Center,
+            "right" | "r" => TextAlignment::Right,
+            other => {
+                return Err(vec![Diagnostic::error(
+                    "E3016",
+                    span,
+                    snippet,
+                    format!("非法的列对齐值 `{other}`"),
+                    "仅支持 `left`/`l`、`center`/`c`、`right`/`r`（示例：`align=l,c,c,r`）。",
+                )]);
+            }
+        };
+        out.push(align);
+    }
+    Ok(out)
+}
+
+fn apply_column_align_override(
+    col_aligns: Option<&[TextAlignment]>,
+    table: &mut TableBlock,
+    col_count: usize,
+    span: &SourceSpan,
+    snippet: &str,
+) -> Result<(), Vec<Diagnostic>> {
+    let Some(aligns) = col_aligns else {
+        return Ok(());
+    };
+    if aligns.len() != col_count {
+        return Err(vec![Diagnostic::error(
+            "E3014",
+            span,
+            snippet,
+            format!(
+                "`align=` 指定的列数（{}）与表格实际列数（{col_count}）不一致",
+                aligns.len()
+            ),
+            format!(
+                "请为全部 {col_count} 列提供对齐方式（例如 `{}`）。",
+                (0..col_count)
+                    .map(|i| if i == 0 { "l" } else { "c" })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        )]);
+    }
+    for (col_spec, &align) in table.columns.iter_mut().zip(aligns.iter()) {
+        col_spec.align = align;
     }
     Ok(())
 }
@@ -1382,6 +1472,87 @@ mod csv_tests {
         } else {
             panic!("expected table");
         }
+
+        // CSV with column alignment shorthand `l,c,r`
+        let aligned = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{#tbl:aln csv="data/ablation.csv" align=l,c,r}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .expect("aligned csv table");
+        if let BlockKind::Table(ta) = aligned.kind {
+            assert_eq!(
+                ta.columns.iter().map(|c| c.align).collect::<Vec<_>>(),
+                vec![
+                    TextAlignment::Left,
+                    TextAlignment::Center,
+                    TextAlignment::Right
+                ]
+            );
+        } else {
+            panic!("expected table");
+        }
+
+        // CSV with full alignment names
+        let aligned_full = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/ablation.csv" align=left,center,right}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .expect("full alignment names");
+        if let BlockKind::Table(taf) = aligned_full.kind {
+            assert_eq!(taf.columns[1].align, TextAlignment::Center);
+            assert_eq!(taf.columns[2].align, TextAlignment::Right);
+        } else {
+            panic!("expected table");
+        }
+
+        // Invalid alignment value => E3016
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/ablation.csv" align=l,justify,r}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3016");
+
+        // Column count mismatch => E3014
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/ablation.csv" align=l,c}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3014");
+
+        // Empty alignment => E3016
+        let err = parse_extended_table(
+            "01.md",
+            1,
+            2,
+            Some(r#"{csv="data/ablation.csv" align=""}"#),
+            "",
+            0,
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err[0].code, "E3016");
 
         let _ = fs::remove_dir_all(&dir);
     }

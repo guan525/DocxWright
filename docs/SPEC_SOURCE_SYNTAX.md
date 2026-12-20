@@ -77,6 +77,15 @@ rows:
 :::
 ```
 
+也可以直接绑定外部 CSV 数据文件（自动剥离 UTF-8 BOM、校验路径不越界且无 symlink 逃逸），并通过 `align=` 控制逐列对齐（支持 `left`/`l`、`center`/`c`、`right`/`r`）：
+
+```markdown
+::: table {#tbl:ablation caption="消融实验结果（%）" style=three-line csv="data/ablation.csv" align=l,c,c,r note="注：均为三次实验平均值。"}
+:::
+```
+
+> 若 `align=` 含非法取值报 `E3016`，列数与 CSV 实际列数不一致报 `E3014`，缺失或越界 CSV 报 `E3020`。可选 `has-header=false` 将首行作为数据行处理。
+
 > 语法错误一律采用 **Fail-Fast 严格报错**：若列宽网格展开后各行总列数不一致、存在非法重叠合并、或引用了不存在的标签，解析器直接报错并给出行列号与修复建议。
 
 ### 1.6 特殊语义槽位（结构层）

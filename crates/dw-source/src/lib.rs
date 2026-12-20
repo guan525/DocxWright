@@ -864,16 +864,16 @@ fn parse_markdown_subsegment(
             }
             Event::Start(Tag::Item) => {
                 let level = list_stack.len().saturating_sub(1) as u8;
-                let (ordered, index, prefix) = match list_stack.last_mut() {
+                let (ordered, index) = match list_stack.last_mut() {
                     Some(Some(num)) => {
                         let current = *num;
                         *num += 1;
-                        (true, Some(current), format!("{current}. "))
+                        (true, Some(current))
                     }
-                    _ => (false, None, "• ".to_string()),
+                    _ => (false, None),
                 };
                 let role = default_body_role.unwrap_or(SemanticRole::ListItem);
-                let mut ab = ActiveBlock::new(
+                let ab = ActiveBlock::new(
                     role,
                     BlockKind::ListItem {
                         ordered,
@@ -882,7 +882,6 @@ fn parse_markdown_subsegment(
                     },
                     span,
                 );
-                ab.push_text(&prefix, &RunStyle::default());
                 active_block = Some(ab);
             }
             Event::End(TagEnd::Item) => {
@@ -1272,8 +1271,16 @@ mod tests {
             .iter()
             .any(|r| r.style.superscript && r.text == "2"));
         assert_eq!(blocks[3].role, SemanticRole::ListItem);
-        assert_eq!(blocks[3].plain_text(), "1. 第一点");
-        assert_eq!(blocks[4].plain_text(), "2. 第二点");
+        assert!(matches!(
+            blocks[3].kind,
+            BlockKind::ListItem {
+                ordered: true,
+                index: Some(1),
+                ..
+            }
+        ));
+        assert_eq!(blocks[3].plain_text(), "第一点");
+        assert_eq!(blocks[4].plain_text(), "第二点");
     }
 
     #[test]
