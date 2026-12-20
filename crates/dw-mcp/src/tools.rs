@@ -27,8 +27,8 @@ use dw_template::{
 };
 use dw_winword::{
     check_fonts_available, collect_required_fonts, load_page_fingerprints, load_page_texts,
-    refresh_fields_and_export_qa_detailed, refresh_fields_in_place, save_page_fingerprints,
-    save_page_texts, sha256_hex,
+    refresh_fields_and_export_qa_detailed, refresh_fields_in_place, run_doctor,
+    save_page_fingerprints, save_page_texts, sha256_hex,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -216,6 +216,16 @@ pub fn tool_definitions() -> Value {
                     "timeout": { "type": "integer", "default": 60 }
                 }
             }
+        },
+        {
+            "name": "dw_doctor",
+            "description": "Run read-only environment self-check (OS, Microsoft Word COM version, WinRT Windows.Data.Pdf availability, and recommended academic fonts).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "skip_word_com": { "type": "boolean", "default": false }
+                }
+            }
         }
     ])
 }
@@ -362,6 +372,16 @@ pub fn call_tool(
                 all_pages,
                 dpi,
                 timeout,
+            ))
+        }
+        "dw_doctor" => {
+            let skip_word_com = args
+                .get("skip_word_com")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = run_doctor(!skip_word_com);
+            Ok(ToolExecution::ok(
+                serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": false })),
             ))
         }
         other => Err((-32601, format!("Unknown MCP tool: {other}"))),

@@ -2,6 +2,7 @@
 //! and ADR-009 incremental WinRT `Windows.Data.Pdf` visual QA (Phase 4).
 
 pub mod com;
+pub mod doctor;
 pub mod error;
 pub mod fonts;
 pub mod incremental;
@@ -13,6 +14,10 @@ pub use com::{
     refresh_fields_and_export_qa_detailed, refresh_fields_and_export_qa_detailed_with_backend,
     refresh_fields_and_export_qa_with_backend, refresh_fields_in_place, save_page_texts,
     MicrosoftWordBackend, PageTextEntry, WordBackend,
+};
+pub use doctor::{
+    evaluate_fonts, run_doctor, DoctorCheckItem, DoctorFontItem, DoctorReport, DoctorStatus,
+    RECOMMENDED_ACADEMIC_FONTS,
 };
 pub use error::WinWordError;
 pub use fonts::{

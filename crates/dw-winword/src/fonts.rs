@@ -77,7 +77,7 @@ pub fn check_fonts_against_set(
     warnings
 }
 
-fn font_matches_installed(requested: &str, installed: &BTreeSet<String>) -> bool {
+pub fn font_matches_installed(requested: &str, installed: &BTreeSet<String>) -> bool {
     let key = normalize_font_name(requested);
     if installed.contains(&key) {
         return true;

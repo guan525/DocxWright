@@ -17,13 +17,14 @@ Use this skill whenever the task involves creating, editing, styling, compiling,
 ## Recommended Agent Loop
 
 1. **Orient & Validate**
+   - Environment check (first run or on missing Word/font issues): `dw_doctor` / `docxwright doctor --format json`
    - MCP: `dw_outline` → `dw_check`
    - CLI: `docxwright outline --dir <proj> --format json` → `docxwright check --dir <proj> --strict --format json`
 2. **Targeted Content Editing**
    - Read only the needed section: `dw_read_section { target: "#sec:intro" }`
    - Replace safely and re-check: `dw_edit_section { target: "#sec:intro", new_content: "..." }`
-   - For tabular experiment data, link CSV instead of hand-copying:
-     `::: table {#tbl:ablation caption="消融实验" style=three-line csv="data/ablation.csv"}`
+   - For tabular experiment data, link CSV with explicit column alignment (`l`/`c`/`r`) instead of hand-copying:
+     `::: table {#tbl:ablation caption="消融实验" style=three-line csv="data/ablation.csv" align=l,c,c,r}`
    - For cross-references, bookmarks wrap only label + number (`表 1`, `图 1`, `(1)`), so write `见 @tbl:ablation` / `如 @fig:acc` / `见式 @eq:loss`.
 3. **Safe Styling / Template Switching**
    - Check available templates: `dw_template_list`

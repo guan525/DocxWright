@@ -26,8 +26,8 @@ use dw_template::{
 };
 use dw_winword::{
     check_fonts_available, collect_required_fonts, load_page_fingerprints, load_page_texts,
-    refresh_fields_and_export_qa_detailed, refresh_fields_in_place, save_page_fingerprints,
-    save_page_texts, sha256_hex,
+    refresh_fields_and_export_qa_detailed, refresh_fields_in_place, run_doctor,
+    save_page_fingerprints, save_page_texts, sha256_hex, DoctorStatus,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -182,6 +182,15 @@ enum Commands {
         /// Default project root directory served by MCP tools
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+    },
+    /// Run read-only environment self-check (OS, Word COM version, WinRT PDF, academic fonts)
+    Doctor {
+        /// Skip spawning Microsoft Word COM probe (useful in headless CI)
+        #[arg(long)]
+        skip_word_com: bool,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 }
 
@@ -473,7 +482,42 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Doctor {
+            skip_word_com,
+            format,
+        } => cmd_doctor(!skip_word_com, format),
     }
+}
+
+fn cmd_doctor(check_word_com: bool, format: OutputFormat) -> ExitCode {
+    let report = run_doctor(check_word_com);
+    match format {
+        OutputFormat::Json => print_json(&report),
+        OutputFormat::Text => {
+            let tag = |s: DoctorStatus| match s {
+                DoctorStatus::Ok => "[OK]",
+                DoctorStatus::Warn => "[WARN]",
+                DoctorStatus::Missing => "[MISSING]",
+                DoctorStatus::Unsupported => "[N/A]",
+                DoctorStatus::Skipped => "[SKIP]",
+            };
+            println!("DocxWright Doctor ({}/{})", report.os, report.arch);
+            for item in [&report.word_com, &report.winrt_pdf, &report.font_summary] {
+                println!("  {} {}: {}", tag(item.status), item.name, item.detail);
+                if let Some(ref hint) = item.suggestion {
+                    if item.status != DoctorStatus::Ok {
+                        println!("       建议: {hint}");
+                    }
+                }
+            }
+            for f in &report.fonts {
+                let mark = if f.installed { "OK" } else { "MISSING" };
+                println!("       - [{mark}] {}", f.font);
+            }
+            println!("{}", report.summary);
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_init(dir: &Path, title: &str) -> ExitCode {

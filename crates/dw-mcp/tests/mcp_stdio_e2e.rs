@@ -105,11 +105,13 @@ fn stdio_jsonrpc_covers_all_12_tools_and_error_paths() {
             json!({ "jsonrpc": "2.0", "id": 13, "method": "nope/method" }),
             json!({ "jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": { "name": "dw_nonexistent", "arguments": {} } }),
             json!({ "jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": { "name": "dw_read_section", "arguments": {} } }),
+            // 13. dw_doctor (skip Word COM in CI/unit tests)
+            json!({ "jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": { "name": "dw_doctor", "arguments": { "skip_word_com": true } } }),
         ],
     );
 
-    // Notification produced no response => 15 responses total.
-    assert_eq!(responses.len(), 15);
+    // Notification produced no response => 16 responses total.
+    assert_eq!(responses.len(), 16);
     assert_eq!(
         responses[0]["result"]["serverInfo"]["name"],
         "docxwright-mcp"
@@ -135,6 +137,7 @@ fn stdio_jsonrpc_covers_all_12_tools_and_error_paths() {
         "dw_diff_track_changes",
         "dw_sync",
         "dw_inspect_pages",
+        "dw_doctor",
     ] {
         assert!(tool_names.contains(&expected), "missing tool {expected}");
     }
@@ -175,6 +178,11 @@ fn stdio_jsonrpc_covers_all_12_tools_and_error_paths() {
     assert_eq!(responses[12]["error"]["code"], -32601);
     assert_eq!(responses[13]["error"]["code"], -32601);
     assert_eq!(responses[14]["error"]["code"], -32602);
+    assert_eq!(responses[15]["result"]["isError"], false);
+    assert_eq!(
+        responses[15]["result"]["structuredContent"]["word_com"]["status"],
+        "skipped"
+    );
 
     // Malformed JSON line => -32700
     let mut bad_out = Vec::new();
