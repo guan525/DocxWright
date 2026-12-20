@@ -49,6 +49,7 @@ fn phase1_end_to_end_semantic_addressing_overrides_dry_run_and_check() {
             "--dir",
             dir.to_str().unwrap(),
             "--strict",
+            "--no-font-check",
             "--format",
             "json",
         ])
@@ -259,6 +260,7 @@ fn phase1_end_to_end_semantic_addressing_overrides_dry_run_and_check() {
             "--dir",
             dir.to_str().unwrap(),
             "--strict",
+            "--no-font-check",
             "--format",
             "json",
         ])

@@ -8,9 +8,9 @@ use crate::baseline::{block_effective_text, collect_sync_blocks, hash_content, n
 use crate::extract::{extract_docx, ExtractedDocx, ExtractedParagraph};
 use crate::SyncError;
 use dw_model::{
-    AlignmentStrategy, BaselineSnapshot, Block, ConflictReason, Diagnostic, Document,
-    MergeConflict, ResponseLetterEntry, SourceSpan, SyncResult, SyncTodoItem, TodoStatus,
-    WordComment,
+    AlignmentStrategy, BaselineSnapshot, Block, BlockKind, ConflictReason, Diagnostic, Document,
+    InlineNode, MergeConflict, ResponseLetterEntry, SourceSpan, SyncResult, SyncTodoItem,
+    TodoStatus, WordComment,
 };
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
@@ -583,16 +583,43 @@ fn analyze_sync(
                     }
                 }
                 Some(source_text) => {
-                    if source_text == wp.text {
+                    // Never auto-merge plain Word text over DisplayMath (Word bookmarks sit on `(1)`
+                    // and OMML cannot be losslessly round-tripped back to LaTeX).
+                    if matches!(
+                        source_block.map(|b| &b.kind),
+                        Some(BlockKind::DisplayMath(_))
+                    ) {
                         continue;
                     }
+
+                    // For Table/Figure captions, strip Word's rendered `SEQ` prefix (e.g. `表 1 `, `Table 1 `, `Fig. 1 `)
+                    // before comparing so unchanged captions never produce spurious patches.
+                    let comparable_word_text = match source_block.map(|b| &b.kind) {
+                        Some(BlockKind::Table(_) | BlockKind::Figure(_)) => {
+                            strip_rendered_caption_prefix(&wp.text)
+                        }
+                        _ => wp.text.as_str(),
+                    };
+
+                    if source_text == comparable_word_text {
+                        continue;
+                    }
+
+                    // Protect paragraphs containing rich Markdown inline syntax (`@ref`, `[@cite]`, `[^fn]`, `$...$`)
+                    // from destructive plain-text overwrites when Word only expanded fields (e.g. `@tbl:x` -> `表 1`).
+                    if source_block.is_some_and(has_field_or_math_inlines)
+                        && word_change_is_likely_field_expansion(&source_text, comparable_word_text)
+                    {
+                        continue;
+                    }
+
                     if !source_changed && word_changed {
                         let unified_diff = make_unified_diff(
                             &base.block_id,
                             &span,
                             wp.para_id.as_deref(),
                             &source_text,
-                            &wp.text,
+                            comparable_word_text,
                         );
                         auto_merged_blocks.push(base.block_id.clone());
                         safe_patches.push(SafeWordEditPatch {
@@ -602,7 +629,7 @@ fn analyze_sync(
                             strategy: detail.strategy,
                             confidence_bp: detail.confidence_bp,
                             source_text,
-                            word_text: wp.text.clone(),
+                            word_text: comparable_word_text.to_string(),
                             unified_diff,
                         });
                     } else if source_changed && word_changed {
@@ -806,4 +833,143 @@ fn analyze_sync(
         },
         safe_patches,
     })
+}
+
+fn has_field_or_math_inlines(block: &Block) -> bool {
+    block.inlines.iter().any(|node| {
+        matches!(
+            node,
+            InlineNode::CrossRef(_)
+                | InlineNode::Citation(_)
+                | InlineNode::FootnoteRef(_)
+                | InlineNode::InlineMath(_)
+        )
+    })
+}
+
+/// Strips Word-rendered `SEQ` caption prefixes such as `表 1 `, `图 2 `, `Table 1 `, `TABLE 1 `, `Fig. 1 `.
+fn strip_rendered_caption_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    for prefix in [
+        "表", "图", "TABLE", "Table", "FIGURE", "Figure", "FIG.", "Fig.",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let after_ws = rest.trim_start();
+            // Consume digits, hyphens, dots, or Roman numerals (e.g., `1`, `1-1`, `2.1`, `I`, `II`).
+            let num_end = after_ws
+                .char_indices()
+                .find(|&(_, ch)| {
+                    !(ch.is_ascii_digit() || matches!(ch, '.' | '-' | 'I' | 'V' | 'X' | 'L' | 'C'))
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(after_ws.len());
+            if num_end > 0 {
+                let tail = after_ws[num_end..].trim_start_matches([':', '：', '.', ' ', '\t']);
+                if !tail.is_empty() {
+                    return tail;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+/// Checks whether every static prose chunk outside `@ref` / `[@cite]` / `[^fn]` / `$math$`
+/// still appears verbatim in order in `word_text`, meaning Word only expanded fields.
+fn word_change_is_likely_field_expansion(source_text: &str, word_text: &str) -> bool {
+    let chunks = extract_static_prose_chunks(source_text);
+    if chunks.is_empty() {
+        return true;
+    }
+    let mut cursor = 0usize;
+    for chunk in chunks {
+        let needle = chunk.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        let Some(pos) = word_text[cursor..].find(needle) else {
+            return false;
+        };
+        cursor += pos + needle.len();
+    }
+    true
+}
+
+fn extract_static_prose_chunks(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 1 < bytes.len() && (bytes[i + 1] == b'@' || bytes[i + 1] == b'^')
+        {
+            if let Some(close_rel) = source[i + 2..].find(']') {
+                chunks.push(&source[start..i]);
+                i = i + 2 + close_rel + 1;
+                start = i;
+                continue;
+            }
+        } else if bytes[i] == b'@' {
+            let mut end = i + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b':' | b'-' | b'_'))
+            {
+                end += 1;
+            }
+            if end > i + 1 {
+                chunks.push(&source[start..i]);
+                i = end;
+                start = i;
+                continue;
+            }
+        } else if bytes[i] == b'$' {
+            if let Some(close_rel) = source[i + 1..].find('$') {
+                chunks.push(&source[start..i]);
+                i = i + 1 + close_rel + 1;
+                start = i;
+                continue;
+            }
+        }
+        let ch_len = source[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+    if start < source.len() {
+        chunks.push(&source[start..]);
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod field_guard_tests {
+    use super::*;
+
+    #[test]
+    fn strips_rendered_chinese_and_english_caption_prefixes() {
+        assert_eq!(
+            strip_rendered_caption_prefix("表 1  文档工作流核心能力对比"),
+            "文档工作流核心能力对比"
+        );
+        assert_eq!(
+            strip_rendered_caption_prefix("TABLE 1 Benchmark comparison"),
+            "Benchmark comparison"
+        );
+        assert_eq!(
+            strip_rendered_caption_prefix("Fig. 2-1: Architecture overview"),
+            "Architecture overview"
+        );
+        assert_eq!(
+            strip_rendered_caption_prefix("普通标题不剥离"),
+            "普通标题不剥离"
+        );
+    }
+
+    #[test]
+    fn distinguishes_pure_field_expansion_from_real_prose_edit() {
+        let src = "核心能力对比见 @tbl:overview，结果见 @tbl:ablation，目标见式 @eq:loss。";
+        let rendered = "核心能力对比见 表 1，结果见 表 2，目标见式 (1)。";
+        assert!(word_change_is_likely_field_expansion(src, rendered));
+
+        let edited = "核心能力全面对比见 表 1，结果见 表 2，目标见式 (1)。";
+        assert!(!word_change_is_likely_field_expansion(src, edited));
+    }
 }

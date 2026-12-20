@@ -85,8 +85,15 @@ fn zh_thesis_example_passes_strict_check_build_blind_and_csv_alignment() {
     let out_docx = work.join("out.docx");
     let out_blind = work.join("blind.docx");
 
-    let (check_ok, check_json) =
-        run_json(&["check", "--dir", &work_s, "--strict", "--format", "json"]);
+    let (check_ok, check_json) = run_json(&[
+        "check",
+        "--dir",
+        &work_s,
+        "--strict",
+        "--no-font-check",
+        "--format",
+        "json",
+    ]);
     assert!(check_ok, "zh-thesis strict check failed: {check_json}");
 
     let (build_ok, build_json) = run_json(&[
@@ -162,8 +169,15 @@ fn en_journal_example_switches_tpami_and_elsevier_presets_and_blind_build() {
     assert!(p2_ok, "preset elsevier failed: {p2_json}");
 
     // Base strict check & blind build.
-    let (check_ok, check_json) =
-        run_json(&["check", "--dir", &work_s, "--strict", "--format", "json"]);
+    let (check_ok, check_json) = run_json(&[
+        "check",
+        "--dir",
+        &work_s,
+        "--strict",
+        "--no-font-check",
+        "--format",
+        "json",
+    ]);
     assert!(check_ok, "en-journal strict check failed: {check_json}");
 
     let base_cfg = fs::read_to_string(work.join("docxwright.toml")).unwrap();

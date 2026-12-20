@@ -70,7 +70,7 @@ pub fn check_fonts_against_set(
                 &span,
                 trimmed,
                 format!("本机未检测到字体 `{trimmed}`，在 Word 中打开或导出 PDF 时可能发生字体替换与排版漂移"),
-                "请安装该字体，或在 `docxwright.toml` / 模板覆盖中改为本机已安装字体（如 `Times New Roman`、`SimSun`、`SimHei`）。",
+                "请安装该字体，在 `docxwright.toml` / 模板覆盖中改为本机已安装字体，或在无中文字体包的 CI 环境中设置 `build.check_fonts = false`（或传入 `--no-font-check`）。",
             ));
         }
     }

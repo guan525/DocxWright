@@ -616,8 +616,10 @@ fn tool_check(dir: &Path, strict: bool) -> ToolExecution {
     }
     diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
     let _ = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
-    let required_fonts = collect_required_fonts(&styles);
-    diagnostics.extend(check_fonts_available(&required_fonts, &cfg_path));
+    if config.build.check_fonts {
+        let required_fonts = collect_required_fonts(&styles);
+        diagnostics.extend(check_fonts_available(&required_fonts, &cfg_path));
+    }
 
     let errors = diagnostics.iter().filter(|d| d.is_error()).count();
     let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();

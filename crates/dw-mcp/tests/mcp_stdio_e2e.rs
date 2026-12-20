@@ -44,6 +44,7 @@ manuscript_dir = "manuscript"
 
 [build]
 output = "output/current.docx"
+check_fonts = false
 "#,
     )
     .unwrap();

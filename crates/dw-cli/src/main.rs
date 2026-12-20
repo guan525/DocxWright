@@ -83,6 +83,9 @@ enum Commands {
         /// Treat warnings as errors
         #[arg(long)]
         strict: bool,
+        /// Skip host font availability check (useful on headless/CI runners without CJK font packs)
+        #[arg(long)]
+        no_font_check: bool,
         /// Output format (text or json)
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -415,8 +418,9 @@ fn main() -> ExitCode {
         Commands::Check {
             dir,
             strict,
+            no_font_check,
             format,
-        } => cmd_check(&dir, strict, format),
+        } => cmd_check(&dir, strict, no_font_check, format),
         Commands::Build {
             dir,
             output,
@@ -1449,7 +1453,7 @@ fn cmd_style_unset(
     ExitCode::SUCCESS
 }
 
-fn cmd_check(dir: &Path, strict_flag: bool, format: OutputFormat) -> ExitCode {
+fn cmd_check(dir: &Path, strict_flag: bool, no_font_check: bool, format: OutputFormat) -> ExitCode {
     let config = match load_project_config(dir) {
         Ok(c) => c,
         Err(diagnostics) => {
@@ -1508,8 +1512,10 @@ fn cmd_check(dir: &Path, strict_flag: bool, format: OutputFormat) -> ExitCode {
     }
     diagnostics.extend(check_document_lints_with_project_dir(&doc, Some(dir)));
     let _ = check_bibliography_crossrefs(dir, &config, &doc, &mut diagnostics);
-    let required_fonts = collect_required_fonts(&styles);
-    diagnostics.extend(check_fonts_available(&required_fonts, &cfg_path));
+    if config.build.check_fonts && !no_font_check {
+        let required_fonts = collect_required_fonts(&styles);
+        diagnostics.extend(check_fonts_available(&required_fonts, &cfg_path));
+    }
 
     let errors = diagnostics.iter().filter(|d| d.is_error()).count();
     let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();
