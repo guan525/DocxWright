@@ -157,27 +157,9 @@ DocxWright ships a pure-Rust **stdio JSON-RPC 2.0 MCP Server** (`docxwright mcp`
 
 ## 🏗️ How It Works
 
-```mermaid
-flowchart LR
-    subgraph SSOT["Single Source of Truth (Plain Text · Git-Friendly)"]
-        MD["Enhanced Markdown (manuscript/*.md)"]
-        TPL["Learnable Template Pack (template.toml + shell.docx)"]
-        DATA["Single-Copy Assets (assets/ · .bib · .csv)"]
-    end
-
-    subgraph ENGINE["DocxWright Rust Engine (100% Local Offline)"]
-        SRC["dw-source / dw-model: Semantic IR & Fail-Fast"]
-        OOXML["dw-ooxml / dw-template: Native OOXML · OMML · Blind · Diff"]
-        SYNC["dw-sync: Anchors · Fuzzy Align · 3-Way Guard"]
-        WIN["dw-winword: Lock Probe · Word COM · WinRT PNG"]
-    end
-
-    AGENT["AI Agent (CLI / 13-Tool MCP)"] <-->|"Section IO · Dry-Run · Visual QA"| ENGINE
-    SSOT --> SRC --> OOXML --> WIN
-    WIN -->|"Refresh Fields + Incremental PNG"| DOCX["100% Native .docx (Ready for Microsoft Word)"]
-    DOCX -->|"Manual Edits & Comments (Word / WPS)"| SYNC
-    SYNC -->|"Conflict-Safe Apply + Response Letter"| SSOT
-```
+<p align="center">
+  <img src="docs/assets/architecture-en.svg" alt="DocxWright Architecture Diagram" width="100%" />
+</p>
 
 ### Dual-Journal Touchstone Benchmarks
 

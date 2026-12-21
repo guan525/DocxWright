@@ -202,27 +202,9 @@ docxwright mcp                                                             # 启
 
 ## 🏗️ 工作原理
 
-```mermaid
-flowchart LR
-    subgraph SSOT["单一真相源 (纯文本 · Git 友好)"]
-        MD["增强版 Markdown 底稿 (manuscript/*.md)"]
-        TPL["可学习模板记忆包 (template.toml + shell.docx)"]
-        DATA["素材单份存放 (assets/ · .bib · .csv)"]
-    end
-
-    subgraph ENGINE["DocxWright Rust 核心引擎 (100% 本地离线)"]
-        SRC["dw-source / dw-model: 语义解析与严格报错"]
-        OOXML["dw-ooxml / dw-template: 原生 OOXML · OMML · 盲审 · Diff"]
-        SYNC["dw-sync: 锚点/指纹对齐与三方冲突守护"]
-        WIN["dw-winword: 文件锁探测 · Word COM · WinRT PNG"]
-    end
-
-    AGENT["AI Agent (CLI / 13 工具 MCP)"] <-->|"局部读写 · 干跑预览 · 看图质检"| ENGINE
-    SSOT --> SRC --> OOXML --> WIN
-    WIN -->|"刷新目录/域 + 增量 PNG"| DOCX["100% 原生 .docx (Microsoft Word 打开提交)"]
-    DOCX -->|"人工微调 / 导师批注 (Word & WPS)"| SYNC
-    SYNC -->|"零冲突安全写回 + Response Letter"| SSOT
-```
+<p align="center">
+  <img src="docs/assets/architecture-zh.svg" alt="DocxWright 架构原理图" width="100%" />
+</p>
 
 ### 双顶刊压力测试试金石
 

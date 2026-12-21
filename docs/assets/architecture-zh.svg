@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 476" width="960" height="476" role="img" aria-label="DocxWright 架构原理图">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="agentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2E1065" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#1E1B4B" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="srcGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0F223D"/>
+      <stop offset="100%" stop-color="#0C192C"/>
+    </linearGradient>
+    <linearGradient id="rustGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#271712"/>
+      <stop offset="100%" stop-color="#18131B"/>
+    </linearGradient>
+    <linearGradient id="wordGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0E203F"/>
+      <stop offset="100%" stop-color="#0B172B"/>
+    </linearGradient>
+    <linearGradient id="syncGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06281E"/>
+      <stop offset="50%" stop-color="#083528"/>
+      <stop offset="100%" stop-color="#06281E"/>
+    </linearGradient>
+    <linearGradient id="arrowSkyRust" gradientUnits="userSpaceOnUse" x1="270" y1="267" x2="309" y2="267">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="arrowRustBlue" gradientUnits="userSpaceOnUse" x1="648" y1="267" x2="687" y2="267">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.35"/>
+    </pattern>
+    <filter id="softGlow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <marker id="headOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#FB923C"/>
+    </marker>
+    <marker id="headBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#60A5FA"/>
+    </marker>
+    <marker id="headPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#A78BFA"/>
+    </marker>
+    <marker id="headEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#34D399"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif; }
+      .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="1" y="1" width="958" height="474" rx="18" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="1" y="1" width="958" height="474" rx="18" fill="url(#dotGrid)"/>
+
+  <!-- Top Header Bar -->
+  <circle cx="38" cy="34" r="5" fill="#F97316"/>
+  <text x="52" y="39" fill="#F8FAFC" font-size="15" font-weight="700">DocxWright · 文匠</text>
+  <text x="192" y="39" fill="#94A3B8" font-size="12.5">AI 原生 Word (.docx) 编译与双向协同架构</text>
+
+  <!-- Header Badges -->
+  <g transform="translate(616, 21)">
+    <rect width="102" height="24" rx="12" fill="#0F1F33" stroke="#1E3A5F"/>
+    <text x="51" y="16" text-anchor="middle" fill="#7DD3FC" font-size="11" font-weight="600">100% 本地离线</text>
+  </g>
+  <g transform="translate(726, 21)">
+    <rect width="102" height="24" rx="12" fill="#271710" stroke="#7C2D12"/>
+    <text x="51" y="16" text-anchor="middle" fill="#FDBA74" font-size="11" font-weight="600">Rust 单文件</text>
+  </g>
+  <g transform="translate(836, 21)">
+    <rect width="92" height="24" rx="12" fill="#1F1638" stroke="#5B21B6"/>
+    <text x="46" y="16" text-anchor="middle" fill="#C4B5FD" font-size="11" font-weight="600">13 MCP 工具</text>
+  </g>
+  <line x1="32" y1="54" x2="928" y2="54" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Top Actor: AI Agent -->
+  <g filter="url(#softGlow)">
+    <rect x="330" y="66" width="300" height="50" rx="12" fill="url(#agentGrad)" stroke="#7C3AED" stroke-width="1.3"/>
+    <text x="480" y="88" text-anchor="middle" fill="#F5F3FF" font-size="14" font-weight="700">AI Agent 交互入口</text>
+    <text x="480" y="106" text-anchor="middle" fill="#C4B5FD" font-size="11.5">Antigravity · Claude Code · Cursor · CLI</text>
+  </g>
+
+  <!-- Bidirectional Connector: Agent <-> Rust Engine -->
+  <line x1="480" y1="122" x2="480" y2="165" stroke="#A78BFA" stroke-width="2" stroke-dasharray="4 3" marker-start="url(#headPurple)" marker-end="url(#headPurple)"/>
+  <rect x="492" y="132" width="166" height="22" rx="11" fill="#1E1B4B" stroke="#4C1D95" stroke-width="1"/>
+  <text x="575" y="146.5" text-anchor="middle" fill="#DDD6FE" font-size="10.5" font-weight="600">局部读写 · 干跑预览 · 看图质检</text>
+
+  <!-- Column 1: Single Source of Truth -->
+  <g filter="url(#softGlow)">
+    <rect x="32" y="172" width="236" height="190" rx="14" fill="url(#srcGrad)" stroke="#0284C7" stroke-width="1.3"/>
+    <rect x="48" y="185" width="76" height="18" rx="9" fill="#0C4A6E"/>
+    <text x="86" y="197.5" text-anchor="middle" fill="#7DD3FC" font-size="9.5" font-weight="700" letter-spacing="0.4">SOURCE</text>
+    <text x="134" y="198.5" fill="#F0F9FF" font-size="13.5" font-weight="700">单一真相源</text>
+
+    <rect x="48" y="214" width="204" height="40" rx="8" fill="#0B1526" stroke="#1E3A5F"/>
+    <text x="60" y="231" fill="#38BDF8" font-size="11.5" font-weight="600" class="mono">manuscript/*.md</text>
+    <text x="60" y="246" fill="#94A3B8" font-size="10.5">增强版 Markdown 语义底稿</text>
+
+    <rect x="48" y="262" width="204" height="40" rx="8" fill="#0B1526" stroke="#1E3A5F"/>
+    <text x="60" y="279" fill="#38BDF8" font-size="11.5" font-weight="600" class="mono">templates/</text>
+    <text x="60" y="294" fill="#94A3B8" font-size="10.5">可学习模板记忆包 + 外壳</text>
+
+    <rect x="48" y="310" width="204" height="40" rx="8" fill="#0B1526" stroke="#1E3A5F"/>
+    <text x="60" y="327" fill="#38BDF8" font-size="11.5" font-weight="600" class="mono">assets/ | .bib | .csv</text>
+    <text x="60" y="342" fill="#94A3B8" font-size="10.5">图片/文献/实验数据单份存放</text>
+  </g>
+
+  <!-- Arrow 1: Source -> Rust Engine -->
+  <line x1="270" y1="267" x2="309" y2="267" stroke="url(#arrowSkyRust)" stroke-width="2.4" marker-end="url(#headOrange)"/>
+
+  <!-- Column 2: Rust Core Engine -->
+  <g filter="url(#softGlow)">
+    <rect x="314" y="172" width="332" height="190" rx="14" fill="url(#rustGrad)" stroke="#EA580C" stroke-width="1.5"/>
+    <rect x="330" y="185" width="90" height="18" rx="9" fill="#7C2D12"/>
+    <text x="375" y="197.5" text-anchor="middle" fill="#FDBA74" font-size="9.5" font-weight="700" letter-spacing="0.4">RUST ENGINE</text>
+    <text x="430" y="198.5" fill="#FFF7ED" font-size="13.5" font-weight="700">DocxWright 核心引擎</text>
+
+    <!-- 2x2 Inner Module Cards -->
+    <rect x="330" y="216" width="144" height="60" rx="9" fill="#171112" stroke="#9A3412" stroke-opacity="0.8"/>
+    <text x="342" y="237" fill="#FB923C" font-size="12" font-weight="700" class="mono">dw-source</text>
+    <text x="342" y="254" fill="#CBD5E1" font-size="10.5">语义寻址 · 防误伤</text>
+    <text x="342" y="268" fill="#94A3B8" font-size="10">Fail-Fast 严格报错</text>
+
+    <rect x="486" y="216" width="144" height="60" rx="9" fill="#171112" stroke="#9A3412" stroke-opacity="0.8"/>
+    <text x="498" y="237" fill="#FB923C" font-size="12" font-weight="700" class="mono">dw-template</text>
+    <text x="498" y="254" fill="#CBD5E1" font-size="10.5">模板解剖 · 外壳复用</text>
+    <text x="498" y="268" fill="#94A3B8" font-size="10">--blind 盲审脱敏</text>
+
+    <rect x="330" y="288" width="144" height="60" rx="9" fill="#171112" stroke="#9A3412" stroke-opacity="0.8"/>
+    <text x="342" y="309" fill="#FB923C" font-size="12" font-weight="700" class="mono">dw-ooxml</text>
+    <text x="342" y="326" fill="#CBD5E1" font-size="10.5">OMML · 三线表 · 文献</text>
+    <text x="342" y="340" fill="#94A3B8" font-size="10">原生域 · 单元格 Diff</text>
+
+    <rect x="486" y="288" width="144" height="60" rx="9" fill="#171112" stroke="#9A3412" stroke-opacity="0.8"/>
+    <text x="498" y="309" fill="#FB923C" font-size="12" font-weight="700" class="mono">dw-winword</text>
+    <text x="498" y="326" fill="#CBD5E1" font-size="10.5">Word COM 域刷新</text>
+    <text x="498" y="340" fill="#94A3B8" font-size="10">WinRT 增量 PNG</text>
+  </g>
+
+  <!-- Arrow 2: Rust Engine -> Native Word Deliverables -->
+  <line x1="648" y1="267" x2="687" y2="267" stroke="url(#arrowRustBlue)" stroke-width="2.4" marker-end="url(#headBlue)"/>
+
+  <!-- Column 3: Native Word Deliverables -->
+  <g filter="url(#softGlow)">
+    <rect x="692" y="172" width="236" height="190" rx="14" fill="url(#wordGrad)" stroke="#2563EB" stroke-width="1.3"/>
+    <rect x="708" y="185" width="70" height="18" rx="9" fill="#1E3A8A"/>
+    <text x="743" y="197.5" text-anchor="middle" fill="#93C5FD" font-size="9.5" font-weight="700" letter-spacing="0.4">OUTPUT</text>
+    <text x="786" y="198.5" fill="#EFF6FF" font-size="13.5" font-weight="700">100% 原生 Word</text>
+
+    <rect x="708" y="214" width="204" height="40" rx="8" fill="#0B1526" stroke="#1E3A8A"/>
+    <text x="720" y="231" fill="#60A5FA" font-size="11.5" font-weight="600">标准 .docx 交付稿</text>
+    <text x="720" y="246" fill="#94A3B8" font-size="10.5">Microsoft Word 直接打开提交</text>
+
+    <rect x="708" y="262" width="204" height="40" rx="8" fill="#0B1526" stroke="#1E3A8A"/>
+    <text x="720" y="279" fill="#60A5FA" font-size="11.5" font-weight="600">红线修订对比稿 (Diff)</text>
+    <text x="720" y="294" fill="#94A3B8" font-size="10.5">按需生成原生 &lt;w:ins&gt;/&lt;w:del&gt;</text>
+
+    <rect x="708" y="310" width="204" height="40" rx="8" fill="#0B1526" stroke="#1E3A8A"/>
+    <text x="720" y="327" fill="#60A5FA" font-size="11.5" font-weight="600">逐页增量视觉质检图</text>
+    <text x="720" y="342" fill="#94A3B8" font-size="10.5">仅重渲染变动页 · 查爆页断行</text>
+  </g>
+
+  <!-- Bottom Round-Trip Sync Loop -->
+  <path d="M 810 364 L 810 414 Q 810 426 798 426 L 162 426 Q 150 426 150 414 L 150 368" fill="none" stroke="#10B981" stroke-width="2.2" marker-end="url(#headEmerald)"/>
+
+  <!-- Sync Label Card -->
+  <g filter="url(#softGlow)">
+    <rect x="252" y="396" width="456" height="56" rx="12" fill="url(#syncGrad)" stroke="#10B981" stroke-width="1.3"/>
+    <text x="480" y="419" text-anchor="middle" fill="#6EE7B7" font-size="12.5" font-weight="700">dw-sync 双向安全回流 · 人工微调 / 导师 Word &amp; WPS 批注</text>
+    <text x="480" y="438" text-anchor="middle" fill="#A7F3D0" font-size="11">w14:paraId 锚点 + 文本指纹兜底 · 三方冲突拦截 · 自动起草 Response Letter</text>
+  </g>
+</svg>
